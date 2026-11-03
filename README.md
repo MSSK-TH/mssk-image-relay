@@ -1,7 +1,7 @@
-# MSSK 生图中转站 —— 私有部署仓
+﻿# MSSK 生图中转站 —— 私有部署仓
 
 > 🔒 **私有仓库**：这里包含中转站的全部实现（含网页管线逆向细节），**不要公开**。
-> 团队同学要装技能请去公开仓：[`MSSK-TH/mssk-image2-skill`](https://github.com/MSSK-TH/mssk-image2-skill)
+> 团队同学要装技能请去公开仓：[`MSSK-TH/mssk-image-skill`](https://github.com/MSSK-TH/mssk-image-skill)
 
 ## 一、这套东西是什么
 
