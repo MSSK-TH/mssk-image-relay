@@ -560,7 +560,9 @@ $('#lightbox').addEventListener('click', (e) => {
 document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeLightbox(); });
 
 async function download(url, name) {
-  const r = await fetch(url, { credentials: 'same-origin' });
+  // 下载永远拿原始 PNG：页面显示用的是 WebP（约 1/6 体积），这里加 raw=1 取原图
+  const rawUrl = url + (url.includes('?') ? '&' : '?') + 'raw=1';
+  const r = await fetch(rawUrl, { credentials: 'same-origin' });
   const blob = await r.blob();
   const a = document.createElement('a');
   a.href = URL.createObjectURL(blob); a.download = name; a.click();

@@ -20,6 +20,18 @@ import fsp from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
+import { createRequire } from 'node:module';
+
+// ---------------------------------------------------------------- sharp（可选）
+// 用来把成图转成 WebP（显示用，体积约为 PNG 的 1/6~1/8）。
+// 没装 sharp 也不会崩：自动退回"直接发 PNG"。
+const requireCjs = createRequire(import.meta.url);
+let sharp = null;
+try {
+  sharp = requireCjs('sharp');
+} catch {
+  sharp = null;
+}
 import { classifyError, humanizeModeration, translateUpstream } from './lib/errors.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -116,6 +128,16 @@ const CFG = {
    */
   imageTtlDays: Number(process.env.IMAGE_TTL_DAYS || 90),
   cleanupIntervalHours: Number(process.env.CLEANUP_INTERVAL_HOURS || 24),
+
+  /**
+   * WebP（显示用）。原 PNG 永远保留 → 只有带 ?raw=1 下载时才拿原图。
+   *   · WEBP=0        关闭（完全退回 PNG）
+   *   · WEBP_MAX_W    显示用的最长边，默认 1600
+   *   · WEBP_QUALITY  质量，默认 82（肉眼几乎无差别）
+   */
+  webpEnabled: String(process.env.WEBP ?? '1') !== '0',
+  webpMaxW: Number(process.env.WEBP_MAX_W || 1600),
+  webpQuality: Number(process.env.WEBP_QUALITY || 82),
 };
 
 if (!CFG.relayToken) {
@@ -534,15 +556,15 @@ async function streamGenerate({ conv, prompt, ratio, refSize, refs = [], model, 
   // 原生路更慢的图（4K/复杂构图）不该被 300s 掐掉；老路保持原值
   const wallMs = CFG.generatePath === 'native' ? CFG.nativeWallMs : CFG.requestTimeoutMs;
   const timer = setTimeout(() => ac.abort(), wallMs);
-  // 原生路没有细粒度阶段事件 → 定时给"还活着"的心跳（不然用户以为卡死）
-  const ticker = CFG.generatePath === 'native'
-    ? setInterval(() => {
-        if (res.writableEnded) return;
-        try {
-          res.write(`data: ${JSON.stringify({ type: 'stage', stage: 'generating', label: `上游正在渲染（已用 ${((Date.now() - t0) / 1000).toFixed(0)}s）`, elapsed: (Date.now() - t0) / 1000 })}\n\n`);
-        } catch { /* 客户端走了就算了 */ }
-      }, CFG.progressTickMs)
-    : null;
+  // 两条路都定时发"还活着"的心跳：
+  //   1) 原生路没有细粒度阶段事件，用户会以为卡死
+  //   2) 过 Cloudflare / 反代时，空闲超过 ~100s 会被掐断，心跳能保住连接
+  const ticker = setInterval(() => {
+    if (res.writableEnded) return;
+    try {
+      res.write(`data: ${JSON.stringify({ type: 'stage', stage: 'generating', label: `上游正在渲染（已用 ${((Date.now() - t0) / 1000).toFixed(0)}s）`, elapsed: (Date.now() - t0) / 1000 })}\n\n`);
+    } catch { /* 客户端走了就算了 */ }
+  }, CFG.progressTickMs);
 
   const t0 = Date.now();
   let all = '';
@@ -566,7 +588,14 @@ async function streamGenerate({ conv, prompt, ratio, refSize, refs = [], model, 
       const nativeUrl = refs.length
         ? `${CFG.relayBase}/v1/images/edits`
         : `${CFG.relayBase}/v1/images/generations`;
-      send({ type: 'stage', stage: 'drawing', label: refs.length ? '正在上传参考图并提交' : '正在提交生成请求' });
+      // ⚠️ 这里只是"把请求发出去"，还没开始画 → stage 必须是 connecting（第 1 格「提交」），
+      //    不能写 drawing，否则进度条会跳到「绘制」而文字还停在「正在提交」。
+      send({ type: 'stage', stage: 'connecting', label: refs.length ? '正在上传参考图并提交' : '正在提交生成请求' });
+      // 原生端点要等到出图才回响应头，中途没有任何事件；
+      // 所以 0.8 秒后补一个「已提交，等待上游出图」，让进度条从「提交」走到「理解」而不是干等。
+      const waitStageTimer = setTimeout(() => {
+        send({ type: 'stage', stage: 'connected', label: '已提交，等待上游出图' });
+      }, 800);
       let resp;
       if (refs.length) {
         // edits 用 multipart：字段名 image（可重复，顺序即"参考图1、参考图2…"）
@@ -599,9 +628,9 @@ async function streamGenerate({ conv, prompt, ratio, refSize, refs = [], model, 
         });
       }
       const txt = await resp.text();
+      clearTimeout(waitStageTimer);
       all = txt;
-      if (!resp.ok) {
-        let code = '', msg = '';
+      if (!resp.ok) {        let code = '', msg = '';
         try { const j = JSON.parse(txt); msg = j?.error?.message || ''; code = j?.error?.code || ''; } catch { /* 非 JSON */ }
         const stage = /判定阶段=([^，,]+)/.exec(msg)?.[1] || '';
         const cats = /类别=([^，,]+)/.exec(msg)?.[1] || '';
@@ -751,21 +780,55 @@ async function streamGenerate({ conv, prompt, ratio, refSize, refs = [], model, 
   await fsp.mkdir(dir, { recursive: true });
   const stamp = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14);
   const file = `${stamp}-${crypto.randomBytes(2).toString('hex')}.png`;
-  await fsp.writeFile(path.join(dir, file), bytes);
+  const pngPath = path.join(dir, file);
+  await fsp.writeFile(pngPath, bytes);
   const size = pngSize(bytes);
+
+  // 同时生成显示用的 WebP（原图 PNG 保留，下载时才用）
+  let webpBytes = 0;
+  if (CFG.webpEnabled && sharp) {
+    try {
+      const w = await makeWebp(pngPath);
+      if (w) webpBytes = w.length;
+    } catch (e) {
+      log('WebP 生成失败（继续用 PNG）', file, e.message);
+    }
+  }
 
   const assistantMsg = {
     role: 'assistant',
     text: finalText || '',          // 上游常常不返回文字，那就不要硬塞一句"已生成图片"
     at: Date.now(),
-    images: [{ file, url: `/api/images/${conv.id}/${file}`, w: size?.w, h: size?.h, bytes: bytes.length }],
+    images: [{ file, url: `/api/images/${conv.id}/${file}`, w: size?.w, h: size?.h, bytes: bytes.length, webpBytes }],
     meta: { ratio: ratioLabel, elapsed: (Date.now() - t0) / 1000, model: model || CFG.relayModel, effort: effort || '(默认)' },
   };
   conv.messages.push(assistantMsg);
   await writeConversation(user, conv);
 
-  log('出图完成', file, (bytes.length / 1024).toFixed(0) + 'KB', ((Date.now() - t0) / 1000).toFixed(1) + 's');
+  log('出图完成', file, (bytes.length / 1024).toFixed(0) + 'KB'
+    + (webpBytes ? ` → WebP ${(webpBytes / 1024).toFixed(0)}KB` : ''),
+    ((Date.now() - t0) / 1000).toFixed(1) + 's');
   send({ type: 'done', message: assistantMsg, elapsed: (Date.now() - t0) / 1000, title: conv.title });
+}
+
+/**
+ * 把 <name>.png 转成同目录的 <name>.png.webp（显示用）。
+ * 已存在就直接返回，不重复转。失败返回 null，调用方回落 PNG。
+ */
+async function makeWebp(pngPath) {
+  if (!sharp) return null;
+  const out = pngPath + '.webp';
+  try {
+    const st = await fsp.stat(out);
+    if (st.size > 0) return { length: st.size, cached: true };
+  } catch { /* 不存在，继续生成 */ }
+  const buf = await sharp(pngPath)
+    .rotate()                                        // 尊重 EXIF 方向
+    .resize({ width: CFG.webpMaxW, withoutEnlargement: true })
+    .webp({ quality: CFG.webpQuality, effort: 4 })
+    .toBuffer();
+  await fsp.writeFile(out, buf);
+  return buf;
 }
 
 // ---------------------------------------------------------------- 静态文件
@@ -1016,10 +1079,45 @@ async function handleRequest(req, res) {
       return needAuth(async () => {
         const file = path.join(imgDir(session.user, mImg[1]), safeName(mImg[2]));
         if (!file.startsWith(imgDir(session.user, mImg[1]))) return json(res, 403, { error: 'forbidden' });
+
+        // 原图（?raw=1）永远发原始 PNG —— 下载按钮用这个
+        const urlObj = new URL(req.url, 'http://x');
+        const wantRaw = urlObj.searchParams.get('raw') === '1';
+        const acceptsWebp = /\bimage\/webp\b/i.test(req.headers.accept || '');
+
         try {
+          if (!wantRaw && CFG.webpEnabled && sharp && acceptsWebp && file.toLowerCase().endsWith('.png')) {
+            // 优先用已生成的 WebP；老图第一次访问时现场生成并缓存
+            const webpFile = file + '.webp';
+            let buf = null;
+            try {
+              buf = await fsp.readFile(webpFile);
+            } catch {
+              try {
+                await makeWebp(file);
+                buf = await fsp.readFile(webpFile);
+              } catch { buf = null; }
+            }
+            if (buf && buf.length) {
+              res.writeHead(200, {
+                'Content-Type': 'image/webp',
+                'Content-Length': buf.length,
+                'Cache-Control': 'private, max-age=86400, immutable',
+                'Vary': 'Accept',
+              });
+              return res.end(buf);
+            }
+          }
+
           const buf = await fsp.readFile(file);
           const mime = MIME[path.extname(file).toLowerCase()] || 'image/png';
-          res.writeHead(200, { 'Content-Type': mime, 'Cache-Control': 'private, max-age=86400' });
+          res.writeHead(200, {
+            'Content-Type': mime,
+            'Content-Length': buf.length,
+            'Cache-Control': 'private, max-age=86400, immutable',
+            'Accept-Ranges': 'bytes',
+            'Vary': 'Accept',
+          });
           res.end(buf);
         } catch { json(res, 404, { error: 'not found' }); }
       })();
