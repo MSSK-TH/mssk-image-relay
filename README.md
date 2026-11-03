@@ -3,6 +3,18 @@
 > 🔒 **私有仓库**：这里包含中转站的全部实现（含网页管线逆向细节），**不要公开**。
 > 团队同学要装技能请去公开仓：[`MSSK-TH/mssk-image-skill`](https://github.com/MSSK-TH/mssk-image-skill)
 
+## 零、当前线上架构（2026-10-24 起，Cloudflare 版）
+
+> 详见 [`docs/架构-Cloudflare版.md`](docs/架构-Cloudflare版.md)
+
+```
+用户/Codex → Cloudflare(443) → Tunnel → 阿里云(127.0.0.1:8080 Caddy + 3001 new-api + 8788 站点)
+                                              └ channel 1/3 出站 → DMIT(代理/shim) → chatgpt.com
+```
+
+- 源站**不开放任何公网端口**（ufw 只留 22）
+- 证书由 Cloudflare 边缘提供
+- OpenAI 侧出口 IP 恒为 DMIT 的 `<OVERSEAS_VPS_IP>`
 ## 一、这套东西是什么
 
 ```
