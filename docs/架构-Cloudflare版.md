@@ -71,6 +71,51 @@ etwork_mode: host（直连，不走 DNS/CF） |
 | 能否完成 | 大上下文时被 CF 掐断 | ✅ 82.9 秒完整跑完 |
 
 **改回去**：Caddyfile 里 `/v1/*` 的 `reverse_proxy 127.0.0.1:3002` 改回 `3001` 即可。
+## 三点六、图片 WebP（显示用，2026-10-24 起）
+
+**目的**：AI 生图单张 0.6~2.9MB，经 DMIT 中转下载要 2~30 秒；转 WebP 后降到 3~113KB。
+
+**实现**：
+- 镜像 `mssk/image-web:webp`（官方 node:22-alpine + `/deps` 里预装 sharp 0.35.5）
+  - 注意：sharp 装在 `/deps`，因为 `/app` 是只读挂载，会覆盖镜像内文件
+- `server.mjs`：保存 PNG 后立即生成同名 `<file>.png.webp`（最长边 1600，质量 82）
+- 图片路由：
+  - 默认 → 客户端 `Accept: image/webp` 时发 WebP（老图首次访问时现场转并缓存）
+  - `?raw=1` → 始终发原始 PNG（前端"下载原图"自动带这个参数）
+- 前端 `app.js`：`download()` 统一追加 `?raw=1`
+
+**环境变量**：
+
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `WEBP` | 1 | 设 0 完全关闭，退回 PNG |
+| `WEBP_MAX_W` | 1600 | 显示用最长边 |
+| `WEBP_QUALITY` | 82 | 质量 |
+
+**实测（1971 张历史图批量转换）**：
+
+| 指标 | 结果 |
+|---|---|
+| 转换耗时 | 730 秒（约 12 分钟） |
+| 体积 | 3,405 MB PNG → **299 MB WebP（9%）** |
+| 失败 | 0 |
+| 单图示例 | 2093 KB → 113 KB；962 KB → 3 KB；608 KB → 42 KB |
+
+**下载速度（经 DMIT）**：
+
+| 类型 | 大小 | 耗时 |
+|---|---|---|
+| WebP（页面显示） | 13.6 KB | **0.79~0.96 秒** |
+| 原图 PNG（下载） | 1.03 MB | 2.1~28.7 秒（取决于 DMIT 链路当时拥塞程度） |
+
+**批量转换命令**（容器内）：
+
+```bash
+docker exec -d image-web-aliyun sh -c 'node /app/convert-all.mjs > /tmp/convert.log 2>&1'
+docker exec image-web-aliyun cat /tmp/convert.log
+```
+
+**回滚**：compose 里 `image: mssk/image-web:webp` 改回 `node:22-alpine`，或在 `image-web.env` 设 `WEBP=0`。
 ## 四、当前端口暴露情况
 
 ```
