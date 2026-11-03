@@ -45,6 +45,9 @@ DMIT 1GB（<OVERSEAS_VPS_IP>，美国）
 | 7 | 控制台空白（200 但 0 字节） | Caddy 站点写成 `http://127.0.0.1:8080` → 只接受 Host=127.0.0.1，隧道传的是域名 | 改成 `:8080` + `bind 127.0.0.1` |
 | 8 | 清掉 hosts 后两个站都打不开 | CF 强制生成 AAAA，本机 IPv6 不可用 | 加 hosts 强制 IPv4（CF 的 IPv6 开关官方已禁止关闭） |
 | 9 | 服务器证书签不下来（Let's Encrypt 超时） | 阿里云访问 acme-v02 超时 | 改用 Cloudflare 边缘证书，源站不需要证书 |
+| 10 | 生图报 **HTTP 502**（new-api 日志里没有请求） | 生图站的 RELAY_BASE 还带着 :9443，CF 不代理该端口 | 改成 RELAY_BASE=http://127.0.0.1:3001 + 容器 
+etwork_mode: host（直连，不走 DNS/CF） |
+| 11 | 服务器上 relay.example.com 解析到旧 IP（DMIT） | 阿里云内网 DNS（100.100.2.136）缓存 | 服务端已改为直连回环，不再依赖域名解析 |
 
 ## 四、当前端口暴露情况
 
