@@ -3,18 +3,34 @@
 > 🔒 **私有仓库**：这里包含中转站的全部实现（含网页管线逆向细节），**不要公开**。
 > 团队同学要装技能请去公开仓：[`MSSK-TH/mssk-image-skill`](https://github.com/MSSK-TH/mssk-image-skill)
 
-## 零、当前线上架构（2026-10-24 起，Cloudflare 版）
+## 零、当前线上架构（2026-10-27 起，DMIT 直连版）
 
-> 详见 [`docs/架构-Cloudflare版.md`](docs/架构-Cloudflare版.md)
+> 详见 [`docs/架构-当前版.md`](docs/架构-当前版.md)。Cloudflare 时代的记录保留在
+> [`docs/架构-历史-Cloudflare版.md`](docs/架构-历史-Cloudflare版.md)，**已废弃**。
 
 ```
-用户/Codex → Cloudflare(443) → Tunnel → 阿里云(127.0.0.1:8080 Caddy + 3001 new-api + 8788 站点)
-                                              └ channel 1/3 出站 → DMIT(代理/shim) → chatgpt.com
+用户 / Codex / 技能
+   │  HTTPS 9443（证书由 DMIT 本机 certbot 提供）
+   ▼
+DMIT <OVERSEAS_VPS_IP>（美国）
+   ├─ caddy:9443      全量反代 → https://<DOMESTIC_VPS_IP>:9443（900s 超时 / flush -1）
+   ├─ microsocks:1080 ← 只放行阿里云 IP；给 new-api 当出口
+   └─ imagegen-shim:8899 ← 只放行阿里云 IP；直连 chatgpt.com
+        │
+        ▼
+阿里云 2C2G（<DOMESTIC_VPS_IP>，广州）ufw 只放行 22 + 9443（仅 DMIT IP）
+   caddy（容器，host 网络）
+     ├─ relay.example.com:9443
+     │    /v1/*  → 127.0.0.1:3002 relay-keepalive → 127.0.0.1:3001 new-api
+     │    /api/* → 127.0.0.1:3001 new-api
+     │    其余   → /srv/console 静态前端
+     └─ image.example.com:9443 → 127.0.0.1:8788 image-web（**不经过 keepalive**）
 ```
 
-- 源站**不开放任何公网端口**（ufw 只留 22）
-- 证书由 Cloudflare 边缘提供
-- OpenAI 侧出口 IP 恒为 DMIT 的 `<OVERSEAS_VPS_IP>`
+- **入口是 DMIT 的 9443**，Cloudflare 已停用（`cloudflared` inactive + disabled）
+- 阿里云只对 DMIT 的 IP 开放 9443；`127.0.0.1:8080` 是 CF 时代遗留，仅回环、无人调用
+- OpenAI 侧出口 IP 恒为 DMIT 的 `<OVERSEAS_VPS_IP>`（`socks5h` 连 DNS 一起走代理）
+
 ## 一、这套东西是什么
 
 ```
