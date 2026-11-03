@@ -926,9 +926,13 @@ const server = http.createServer(async (req, res) => {
     if (body.web_effort) webEffort = String(body.web_effort);
     if (body.web_conv_key) webConvKey = String(body.web_conv_key);
     // ⚠️ image-web 走 new-api 时，顶层自定义字段会被 new-api 的强类型结构体丢掉，
-    //    所以对话钥匙走 style（json.RawMessage，能透传）。两种写法都认。
-    if (!webConvKey && body.style && typeof body.style === 'object' && body.style.mssk_conv) {
-      webConvKey = String(body.style.mssk_conv);
+    //    所以这几个参数走 style（json.RawMessage，能透传）。两种写法都认。
+    if (body.style && typeof body.style === 'object') {
+      const st = body.style;
+      if (!webConvKey && st.mssk_conv) webConvKey = String(st.mssk_conv);
+      if (!webMode || webMode === 'chat') { if (st.mssk_mode) webMode = String(st.mssk_mode); }
+      if (!webModel && st.mssk_model) webModel = String(st.mssk_model);
+      if (!webEffort && st.mssk_effort) webEffort = String(st.mssk_effort);
     }
     log(`→ images/generations model=${model} n=${n} size=${body.size || '-'} quality=${body.quality || '-'}`
       + `${webModel || webMode !== 'chat' ? ` web=${webMode}/${webModel || 'auto'}` : ''} prompt=${prompt.slice(0, 60)}`);

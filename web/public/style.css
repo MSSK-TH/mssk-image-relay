@@ -33,16 +33,17 @@ body {
   overflow: hidden;
   -webkit-font-smoothing: antialiased;
 }
-/* 壁纸要看得见 —— 只压一层薄薄的暗罩，别压成纯黑 */
+/* 【2026-11-03】换成纯色背景。
+   原来铺的是 /assets/wall-2.jpg（街景 + 人物插画），信息密度太高，
+   跟满屏的图片/面板抢注意力。这里改成和 --bg 同一支的深紫褐纯色，
+   只留一层极淡的顶部提亮（不加图片、不加花纹）。 */
 .wall {
   position: fixed; inset: 0; z-index: 0;
-  background: url("/assets/wall-2.jpg") center/cover no-repeat;
+  background: #140a12;
 }
 .wall::after {
   content: ""; position: absolute; inset: 0;
-  background:
-    radial-gradient(120% 85% at 12% -10%, rgba(255, 77, 141, .28), transparent 58%),
-    linear-gradient(180deg, rgba(16, 8, 14, .30) 0%, rgba(16, 8, 14, .52) 55%, rgba(16, 8, 14, .72) 100%);
+  background: linear-gradient(180deg, rgba(255, 123, 176, .045) 0%, rgba(0, 0, 0, 0) 34%);
 }
 .muted { color: var(--muted); }
 button { font-family: inherit; }

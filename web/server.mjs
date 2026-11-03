@@ -57,6 +57,10 @@ const CFG = {
   port: Number(process.env.PORT || 8787),
   dataDir: path.resolve(process.env.DATA_DIR || path.join(__dirname, 'data')),
   relayBase: (process.env.RELAY_BASE || 'https://relay.example.com:9443').replace(/\/+$/, ''),
+  // 【2026-10-30】网关地址。原来写死 http://imagegen-shim:8899 —— 那是 DMIT 上的容器名，
+  // 阿里云这台解析不了 → /api/models 每次 fetch 失败 → 静默回退成 relay 的对话模型表
+  // → 前端「网页模式 + 推理档」下拉永远拿不到 slug。改成实地址，可用 SHIM_BASE 覆盖。
+  shimBase: (process.env.SHIM_BASE || 'http://127.0.0.1:8899').replace(/\/+$/, ''),
   relayToken: process.env.RELAY_TOKEN || '',
   relayModel: process.env.RELAY_MODEL || 'gpt-5.6-sol',
   // 推理程度（reasoning.effort）
@@ -476,7 +480,11 @@ const REFUSAL_RE = /内容安全|安全系统|safety system|image safety|flagged
 const isRefusalText = (s) => !!s && REFUSAL_RE.test(String(s));
 
 // ---------------------------------------------------------------- SSE 上游解析
-async function streamGenerate({ conv, prompt, ratio, refSize, refs = [], model, effort, background = '', imageModel = '', res, user }) {
+async function streamGenerate({ conv, prompt, ratio, refSize, refs = [], model, effort, background = '', imageModel = '',
+  // 【2026-10-30】网页管线的三个上游参数。前端一直在发，但这里以前没有接收，
+  // 导致界面上的「聊天/工作」「推理档」「模型版本」三个开关全是装饰品。
+  webMode = '', webModel = '', webEffort = '',
+  res, user }) {
   // 比例（实测：请求参数控不了，只有写进提示词才有效）
   //   ''     = 让模型自己定
   //   'auto' = 画布宽高比自动适配参考图1（改图时最常用）
@@ -607,6 +615,10 @@ async function streamGenerate({ conv, prompt, ratio, refSize, refs = [], model, 
         fd.append('model', imageModel || CFG.imageModel);
         fd.append('prompt', effPrompt);
         fd.append('web_conv_key', webConvKey);
+        // 网页管线三参数：multipart 会被 new-api 原样透传
+        if (webMode) fd.append('web_mode', webMode);
+        if (webModel) fd.append('web_model', webModel);
+        if (webEffort) fd.append('web_effort', webEffort);
         if (background === 'transparent') fd.append('background', 'transparent');  // 真参数，原生端点认
         for (const rf of refs) {
           const mime = rf.ext === 'jpg' || rf.ext === 'jpeg' ? 'image/jpeg'
@@ -630,7 +642,12 @@ async function streamGenerate({ conv, prompt, ratio, refSize, refs = [], model, 
             // ⚠️ 不能直接加顶层 web_conv_key：new-api 的 ImageRequest 是强类型结构体，
             //    JSON 请求里的未知顶层字段会被丢弃（multipart 才原样透传）。
             //    style 是 json.RawMessage，能活着到 shim。
-            style: { mssk_conv: webConvKey },
+            style: {
+              mssk_conv: webConvKey,
+              ...(webMode ? { mssk_mode: webMode } : {}),
+              ...(webModel ? { mssk_model: webModel } : {}),
+              ...(webEffort ? { mssk_effort: webEffort } : {}),
+            },
             ...(background === 'transparent' ? { background: 'transparent' } : {}),
           }),
           signal: ac.signal,
@@ -809,7 +826,14 @@ async function streamGenerate({ conv, prompt, ratio, refSize, refs = [], model, 
     text: finalText || '',          // 上游常常不返回文字，那就不要硬塞一句"已生成图片"
     at: Date.now(),
     images: [{ file, url: `/api/images/${conv.id}/${file}`, w: size?.w, h: size?.h, bytes: bytes.length, webpBytes }],
-    meta: { ratio: ratioLabel, elapsed: (Date.now() - t0) / 1000, model: model || CFG.relayModel, effort: effort || '(默认)' },
+    meta: {
+      ratio: ratioLabel, elapsed: (Date.now() - t0) / 1000,
+      // 【2026-11-03】标签以前写的是 model || CFG.relayModel —— 而 model 是界面的显示名（"GPT-6"），
+      // 后端用 relay 的对话模型表校验不过就兜底成 gpt-5.6-sol，等于**永远显示假的**。
+      // 现在优先显示真正传给上游的 slug + 推理档。
+      model: webModel || model || CFG.relayModel,
+      effort: webEffort || effort || '(默认)',
+    },
   };
   conv.messages.push(assistantMsg);
   await writeConversation(user, conv);
@@ -940,7 +964,7 @@ async function handleRequest(req, res) {
         }
         try {
           const mode = String(url.searchParams.get('mode') || 'chat');
-          const r = await fetch('http://imagegen-shim:8899/web/models?mode=' + encodeURIComponent(mode));
+          const r = await fetch(CFG.shimBase + '/web/models?mode=' + encodeURIComponent(mode));
           const j = await r.json();
           const vs = j.versions || [];
           if (vs.length) {
@@ -1069,6 +1093,10 @@ async function handleRequest(req, res) {
           await streamGenerate({
             conv, prompt: effPrompt, refs, model, effort, res, user: session.user,
             imageModel: CFG.imageModelChoices.includes(String(b.imageModel || '')) ? String(b.imageModel) : '',
+            // 网页管线的三个上游参数（白名单校验，别把任意字符串丢给上游）
+            webMode: ['chat', 'work'].includes(String(b.web_mode || '')) ? String(b.web_mode) : '',
+            webModel: /^[a-z0-9][a-z0-9._-]{0,63}$/i.test(String(b.web_model || '')) ? String(b.web_model) : '',
+            webEffort: /^[a-z]{0,16}$/i.test(String(b.web_effort || '')) ? String(b.web_effort) : '',
             ratio: String(b.ratio || '').slice(0, 12),
             // 透明底：前端传 true 或 'transparent' 都认；只折提示词、不传上游参数
             background: (b.transparent === true || b.background === 'transparent') ? 'transparent' : '',

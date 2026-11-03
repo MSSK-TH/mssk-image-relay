@@ -33,6 +33,10 @@ const MODEL_OVERRIDE = process.env.WEB_MODEL || 'auto';
 const COOKIE_FILE = process.env.WEB_COOKIE_FILE || '/app/web-cookie.txt';
 const IDLE_MS = Number(process.env.WEB_IDLE_TIMEOUT_MS || 180000);
 const WALL_MS = Number(process.env.WEB_WALL_MS || 900000);
+// 【2026-11-03】SSE 里没找到图时，去对话里补捞的最长等待时间。
+// 起因：用 thinking 档（如 gpt-6-thinking）时，SSE 4 秒就结束且不带图，
+// 但对话其实还在后台继续画（实测 41 秒后才出图）→ 我们误判失败 → 回退原生又画了一张。
+const CONV_RECOVER_MS = Number(process.env.WEB_CONV_RECOVER_MS || 150000);
 
 const log = (...a) => console.log('[webpipe]', ...a);
 
@@ -387,16 +391,20 @@ async function downloadAsset(token, assetId) {
   let url = '';
   try { url = JSON.parse(text).download_url || ''; } catch { url = ''; }
   if (!url) throw new Error('没有 download_url');
-  // ⚠️ estuary 链接也要带 cookie/UA，否则 403（实测：裸 fetch → 403，带上就 200）
+  // ⚠️ estuary 不是外部 CDN，它就是 chatgpt.com 的后端接口（/backend-api/estuary/content?id=...），
+  //    所以**必须带 Bearer token**。只带 cookie 会 403 {"detail":"File stream access denied."}
+  //    （2026-11-03 实测：cookie+UA → 403；加 Bearer → 200，3187KB）
   const r2 = await fetch(url, {
     headers: {
-      cookie,
-      'user-agent': UA,
-      accept: 'image/avif,image/webp,image/png,image/*,*/*;q=0.8',
+      ...headers(cookie, token, { accept: 'image/avif,image/webp,image/png,image/*,*/*;q=0.8' }, new URL(url).pathname),
       referer: `${BASE}/`,
     },
   });
-  if (!r2.ok) throw new Error(`estuary HTTP ${r2.status}`);
+  if (!r2.ok) {
+    let body = '';
+    try { body = (await r2.text()).slice(0, 160).replace(/\s+/g, ' '); } catch {}
+    throw new Error(`estuary HTTP ${r2.status} host=${new URL(url).host} ${body}`);
+  }
   const buf = Buffer.from(await r2.arrayBuffer());
   return { b64: buf.toString('base64'), bytes: buf.length };
 }
@@ -526,6 +534,25 @@ export async function generateViaWeb({
     ...[...text.matchAll(/"asset_pointer"\s*:\s*"sediment:\/\/([A-Za-z0-9_-]+)"/g)].map((m) => m[1]),
     ...[...text.matchAll(/"asset_pointer"\s*:\s*"file-service:\/\/([A-Za-z0-9_-]+)"/g)].map((m) => m[1]),
   ])];
+  const returnedConvId = (/"conversation_id"\s*:\s*"([A-Za-z0-9_-]+)"/.exec(text) || [])[1] || conversationId || '';
+
+  // 【2026-11-03】SSE 结束了但没带图 —— 先别急着判失败。
+  // thinking 档的对话会在后台继续画，图最后落在对话里（实测 SSE 4s 结束、41s 才出图）。
+  // 这里按 convId 轮询对话把图补捞回来，避免"误判失败 → 回退原生 → 又画一张"。
+  if (!ids.length && returnedConvId) {
+    log(`SSE 结束时没有图，开始从对话补捞（最多 ${Math.round(CONV_RECOVER_MS / 1000)}s）conv=${returnedConvId.slice(0, 8)}`);
+    const deadline = Date.now() + CONV_RECOVER_MS;
+    while (Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 4000));
+      try {
+        ids.push(...(await assetsInConversation(returnedConvId, token)));
+      } catch (e) {
+        log(`  补捞查询失败：${String(e.message).slice(0, 80)}`);
+      }
+      if (ids.length) { log(`  ✅ 补捞到图（等了 ${((Date.now() - t0) / 1000).toFixed(1)}s）`); break; }
+    }
+  }
+
   if (!ids.length) {
     // 没有图 → 把模型的话原样抛出（内容政策/其他）
     const said = [...text.matchAll(/"parts":\["((?:[^"\\]|\\.)*)"/g)]
@@ -533,14 +560,32 @@ export async function generateViaWeb({
       .filter((s) => s && s.trim()).join(' ').slice(0, 300);
     throw Object.assign(new Error(said || '网页管线没有返回图片'), {
       upstream: true, refusal: /内容政策|content policy/i.test(said), definitive: true, web: true,
+      conversationId: returnedConvId,
     });
   }
 
   const { b64, bytes } = await downloadAsset(token, ids[0]);
-  const returnedConvId = (/"conversation_id"\s*:\s*"([A-Za-z0-9_-]+)"/.exec(text) || [])[1] || conversationId || '';
   log(`✅ 网页管线出图 ${bytes ? Math.round(bytes / 1024) + 'KB' : ''} 用时 ${((Date.now() - t0) / 1000).toFixed(1)}s`
     + `${returnedConvId ? ` conv=${returnedConvId.slice(0, 8)}` : ''}`);
   return { b64, elapsed: (Date.now() - t0) / 1000, model, reqId: ids[0], conversationId: returnedConvId };
+}
+
+/**
+ * 从一个对话里把所有图片资源指针捞出来（新的在前）。
+ * 用途：SSE 没带图时，对话里可能已经有图了。
+ */
+async function assetsInConversation(conversationId, token) {
+  if (!conversationId) return [];
+  const tk = token || await getAccessToken();
+  const cookie = readCookie();
+  const p = `/backend-api/conversation/${conversationId}`;
+  const r = await fetch(BASE + p, { headers: headers(cookie, tk, { accept: '*/*' }, p) });
+  if (!r.ok) return [];
+  const raw = await r.text();
+  return [...new Set([
+    ...[...raw.matchAll(/"asset_pointer"\s*:\s*"sediment:\/\/([A-Za-z0-9_-]+)"/g)].map((m) => m[1]),
+    ...[...raw.matchAll(/"asset_pointer"\s*:\s*"file-service:\/\/([A-Za-z0-9_-]+)"/g)].map((m) => m[1]),
+  ])];
 }
 
 /**
