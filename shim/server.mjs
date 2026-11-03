@@ -27,7 +27,52 @@
 import http from 'node:http';
 import fs from 'node:fs';
 import { createHash } from 'node:crypto';
-import { generateViaWeb, WEB, listWebModels, setSurfaceMode, getSurfaceMode } from './webpipe.mjs';
+import { generateViaWeb, getConversationLeaf, WEB, listWebModels, setSurfaceMode, getSurfaceMode } from './webpipe.mjs';
+
+/* ============================================================================
+ * 对话续接映射（2026-10-27）
+ *
+ *   调用方每次带一个 web_conv_key（image-web 用「用户:本地对话id」），
+ *   本进程记住这个 key 对应的上游 conversation_id 和叶子节点。
+ *   下一轮同一个 key → 落进同一个 ChatGPT 对话，上下文天然继承。
+ *
+ *   为什么由 shim 存而不是调用方存：
+ *   conversation_id / parent_message_id 是 ChatGPT 内部标识，只有 shim 打得通
+ *   /backend-api/conversation 接口；让上游之外的人持有它们没有意义。
+ *
+ *   落盘在 /tmp：容器重启会丢 → 下次就是新建对话，属于优雅降级，不报错。
+ * ========================================================================== */
+const CONV_MAP_FILE = process.env.WEB_CONV_MAP || '/tmp/web-conv-map.json';
+let convMap = new Map();
+try {
+  const raw = JSON.parse(fs.readFileSync(CONV_MAP_FILE, 'utf8'));
+  for (const [k, v] of Object.entries(raw || {})) if (v && v.conversationId) convMap.set(k, v);
+  if (convMap.size) log(`已载入 ${convMap.size} 条对话映射`);
+} catch { /* 没有就是空表 */ }
+
+let convMapDirty = false;
+function persistConvMap() {
+  if (!convMapDirty) return;
+  convMapDirty = false;
+  try {
+    fs.writeFileSync(CONV_MAP_FILE, JSON.stringify(Object.fromEntries(convMap), null, 0));
+  } catch (e) { log('对话映射落盘失败：', e.message); }
+}
+setInterval(persistConvMap, 10000).unref?.();
+
+function rememberConv(key, conversationId, parentMessageId) {
+  if (!key || !conversationId) return;
+  convMap.set(key, { conversationId, parentMessageId: parentMessageId || '', at: Date.now() });
+  convMapDirty = true;
+}
+function forgetConv(key) {
+  if (!key) return;
+  convMap.delete(key);
+  convMapDirty = true;
+}
+function lookupConv(key) {
+  return key ? convMap.get(key) : null;
+}
 
 const CFG = {
   port: Number(process.env.PORT || 8899),
@@ -801,6 +846,8 @@ const server = http.createServer(async (req, res) => {
   let webMode = 'chat';
   let webModel = '';
   let webEffort = '';
+  // 【2026-10-27】对话续接的钥匙（调用方生成，本进程据此找回上游 conversation_id）
+  let webConvKey = '';
 
   if (isEdit) {
     // ---- /v1/images/edits：multipart（Codex 走这条）或 JSON 都支持 ----
@@ -826,6 +873,7 @@ const server = http.createServer(async (req, res) => {
         else if (part.name === 'model') model = part.body.toString('utf8').trim();
         else if (part.name === 'n') n = Number(part.body.toString('utf8')) || 1;
         else if (part.name === 'background') reqBackground = part.body.toString('utf8').trim();
+        else if (part.name === 'web_conv_key') webConvKey = part.body.toString('utf8').trim();
         // mask：目前只记日志不转发 —— 原生契约是否支持遮罩我们还没验证过（别假装支持）。
         else if (part.name === 'mask') log('   ℹ️ 收到 mask 字段（当前不转发，见 docs）');
       }
@@ -839,6 +887,7 @@ const server = http.createServer(async (req, res) => {
       if (j.web_mode) webMode = String(j.web_mode);
       if (j.web_model) webModel = String(j.web_model);
       if (j.web_effort) webEffort = String(j.web_effort);
+      if (j.web_conv_key) webConvKey = String(j.web_conv_key);
       // 官方 Codex 的 JSON 契约是 images:[{image_url}]；也兼容单值 image / 裸 base64。
       const raw = Array.isArray(j.images) ? j.images : (j.image ? [j.image] : []);
       for (const entry of raw) {
@@ -875,6 +924,12 @@ const server = http.createServer(async (req, res) => {
     if (body.web_mode) webMode = String(body.web_mode);
     if (body.web_model) webModel = String(body.web_model);
     if (body.web_effort) webEffort = String(body.web_effort);
+    if (body.web_conv_key) webConvKey = String(body.web_conv_key);
+    // ⚠️ image-web 走 new-api 时，顶层自定义字段会被 new-api 的强类型结构体丢掉，
+    //    所以对话钥匙走 style（json.RawMessage，能透传）。两种写法都认。
+    if (!webConvKey && body.style && typeof body.style === 'object' && body.style.mssk_conv) {
+      webConvKey = String(body.style.mssk_conv);
+    }
     log(`→ images/generations model=${model} n=${n} size=${body.size || '-'} quality=${body.quality || '-'}`
       + `${webModel || webMode !== 'chat' ? ` web=${webMode}/${webModel || 'auto'}` : ''} prompt=${prompt.slice(0, 60)}`);
   }
@@ -889,9 +944,43 @@ const server = http.createServer(async (req, res) => {
   const generateOne = async () => {
     // ① 网页管线（只有非 codex-* 模型才走）
     if (WEB.enabled && !isCodexModel) {
+      const saved = lookupConv(webConvKey);
       try {
-        const w = await generateViaWeb({ prompt: effPrompt, refDataUrls, model: webModel, effort: webEffort });
-        if (w && w.b64) return w;
+        let w;
+        try {
+          if (saved) {
+            log(`   🔗 续接对话 conv=${String(saved.conversationId).slice(0, 8)}`
+              + ` parent=${String(saved.parentMessageId).slice(0, 8)} key=${webConvKey.slice(-12)}`);
+          }
+          w = await generateViaWeb({
+            prompt: effPrompt,
+            refDataUrls,
+            model: webModel,
+            effort: webEffort,
+            conversationId: saved?.conversationId || '',
+            parentMessageId: saved?.parentMessageId || '',
+          });
+        } catch (e) {
+          // 续接失败（对话被删 / 过期 / 结构变了）→ 丢掉记录，按新建对话重试一次。
+          // 不重试的话用户会看到一个本可以自动恢复的报错。
+          if (!saved) throw e;
+          log(`   ↩️ 续接失败（${String(e.message).slice(0, 100)}）→ 丢掉记录，改新建对话重试`);
+          forgetConv(webConvKey);
+          w = await generateViaWeb({ prompt: effPrompt, refDataUrls, model: webModel, effort: webEffort });
+        }
+        if (w && w.b64) {
+          // 记下这一轮的叶子节点，下一轮 parent_message_id 用它
+          if (webConvKey && w.conversationId) {
+            try {
+              const leaf = await getConversationLeaf(w.conversationId);
+              rememberConv(webConvKey, w.conversationId, leaf);
+            } catch (e) {
+              rememberConv(webConvKey, w.conversationId, '');
+              log(`   ⚠️ 取叶子节点失败（下轮会当新对话）：${String(e.message).slice(0, 80)}`);
+            }
+          }
+          return w;
+        }
       } catch (e) {
         log(`   ↩️ 网页管线失败（${String(e.message).slice(0, 140)}）→ 切原生端点`);
       }

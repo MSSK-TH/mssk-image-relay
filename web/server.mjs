@@ -597,11 +597,16 @@ async function streamGenerate({ conv, prompt, ratio, refSize, refs = [], model, 
         send({ type: 'stage', stage: 'connected', label: '已提交，等待上游出图' });
       }, 800);
       let resp;
+      // 【2026-10-27】对话续接钥匙：同一个本地对话 → 同一个上游对话。
+      // 用「用户 hash + 本地对话 id」，不含明文 token，也不怕别人猜到。
+      const webConvKey = crypto.createHash('sha256').update(String(user || '')).digest('hex').slice(0, 12)
+        + ':' + conv.id;
       if (refs.length) {
         // edits 用 multipart：字段名 image（可重复，顺序即"参考图1、参考图2…"）
         const fd = new FormData();
         fd.append('model', imageModel || CFG.imageModel);
         fd.append('prompt', effPrompt);
+        fd.append('web_conv_key', webConvKey);
         if (background === 'transparent') fd.append('background', 'transparent');  // 真参数，原生端点认
         for (const rf of refs) {
           const mime = rf.ext === 'jpg' || rf.ext === 'jpeg' ? 'image/jpeg'
@@ -622,6 +627,10 @@ async function streamGenerate({ conv, prompt, ratio, refSize, refs = [], model, 
             model: imageModel || CFG.imageModel,
             prompt: effPrompt,
             n: 1,
+            // ⚠️ 不能直接加顶层 web_conv_key：new-api 的 ImageRequest 是强类型结构体，
+            //    JSON 请求里的未知顶层字段会被丢弃（multipart 才原样透传）。
+            //    style 是 json.RawMessage，能活着到 shim。
+            style: { mssk_conv: webConvKey },
             ...(background === 'transparent' ? { background: 'transparent' } : {}),
           }),
           signal: ac.signal,

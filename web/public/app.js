@@ -63,10 +63,29 @@ async function api(path, { method = 'GET', body } = {}) {
   return data;
 }
 
-function toast(msg, isErr) {
+function toast(msg, isErr, ms) {
   const t = el('div', 'toast' + (isErr ? ' err' : ''), msg);
   $('#toasts').appendChild(t);
-  setTimeout(() => t.remove(), isErr ? 7000 : 3200);
+  setTimeout(() => t.remove(), ms || (isErr ? 7000 : 3200));
+}
+
+/**
+ * 【2026-10-27】换模型时的提醒
+ *
+ * 现在的对话是**续接着上游同一个 ChatGPT 对话**的（靠 web_conv_key）。
+ * 一个上游对话带模型属性：中途换模型，续接有可能不稳定或风格断档。
+ *
+ * 但**不自动新建对话** —— 那会把上下文直接丢掉，用户未必想要。
+ * 这里只提示一句，让用户自己决定是「继续」还是「新建对话」。
+ */
+let lastModelHintAt = 0;
+function hintModelSwitch() {
+  const hasHistory = (state.conv?.messages || []).some((m) => m.text);
+  if (!hasHistory) return;                       // 空对话，换模型没损失，不打扰
+  const now = Date.now();
+  if (now - lastModelHintAt < 8000) return;      // 连点几下只提示一次
+  lastModelHintAt = now;
+  toast('已换模型。当前对话接着上游同一个对话，换模型后继续聊可能风格断档 —— 建议新建对话重新开始，不换也能接着用。', false, 8000);
 }
 
 // ------------------------------------------------------------------ 登录
@@ -247,7 +266,11 @@ async function loadModels() {
     direction: 'down', align: 'right',
     items: state.models.map((m) => ({ value: m, label: state.modelLabels[m] ? `${m}` : m, hint: state.modelLabels[m] || '' })),
     value: state.model,
-    onPick: (v) => { state.model = v; savePrefs(); renderEfforts(); },
+    onPick: (v) => {
+      const changed = !!state.model && state.model !== v;
+      state.model = v; savePrefs(); renderEfforts();
+      if (changed) hintModelSwitch();
+    },
   });
   updateEffortDd = makeDropdown($('#effort'), {
     direction: 'up',
@@ -1092,3 +1115,4 @@ document.getElementById('updateNow')?.addEventListener('click', () => location.r
 boot();
 setInterval(checkVersion, 20000);
 checkVersion();
+

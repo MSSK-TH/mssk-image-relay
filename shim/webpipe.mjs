@@ -405,7 +405,16 @@ async function downloadAsset(token, assetId) {
  * 走网页管线生成一张图。
  * @returns {{b64:string, elapsed:number, model:string, reqId:string}}
  */
-export async function generateViaWeb({ prompt, refDataUrls = [], model: modelOverride = '', effort = '' }) {
+export async function generateViaWeb({
+  prompt,
+  refDataUrls = [],
+  model: modelOverride = '',
+  effort = '',
+  // 【2026-10-27】对话续接：带上这两个值就落进同一个 ChatGPT 对话，
+  // 不传就是新建（和以前完全一样，向后兼容）。
+  conversationId = '',
+  parentMessageId = '',
+}) {
   const t0 = Date.now();
   let token = await getAccessToken();
   const model = modelOverride || await resolveModel(token);
@@ -454,7 +463,7 @@ export async function generateViaWeb({ prompt, refDataUrls = [], model: modelOve
       content: { content_type: refs.length ? 'multimodal_text' : 'text', parts },
       metadata,
     }],
-    parent_message_id: crypto.randomUUID(),
+    parent_message_id: parentMessageId || crypto.randomUUID(),
     model,
     client_prepare_state: 'sent',
     timezone_offset_min: -480,
@@ -471,6 +480,9 @@ export async function generateViaWeb({ prompt, refDataUrls = [], model: modelOve
     paragen_cot_summary_display_override: 'allow',
     force_parallel_switch: 'auto',
   };
+  // ★ 续接同一个对话（2026-10-27 实测通过）：带上 conversation_id，
+  //   后端就会把这条消息挂到 parent_message_id 指的那个节点下，不再新建对话。
+  if (conversationId) body.conversation_id = conversationId;
   // 推理强度（thinking_effort）：实测服务端接受 minimal / low / standard / extended / max。
   // 不设白名单 —— 设了会把「轻度(minimal)」这类值静默丢掉，换档看起来没效果。
   if (effort) {
@@ -525,8 +537,26 @@ export async function generateViaWeb({ prompt, refDataUrls = [], model: modelOve
   }
 
   const { b64, bytes } = await downloadAsset(token, ids[0]);
-  log(`✅ 网页管线出图 ${bytes ? Math.round(bytes / 1024) + 'KB' : ''} 用时 ${((Date.now() - t0) / 1000).toFixed(1)}s`);
-  return { b64, elapsed: (Date.now() - t0) / 1000, model, reqId: ids[0] };
+  const returnedConvId = (/"conversation_id"\s*:\s*"([A-Za-z0-9_-]+)"/.exec(text) || [])[1] || conversationId || '';
+  log(`✅ 网页管线出图 ${bytes ? Math.round(bytes / 1024) + 'KB' : ''} 用时 ${((Date.now() - t0) / 1000).toFixed(1)}s`
+    + `${returnedConvId ? ` conv=${returnedConvId.slice(0, 8)}` : ''}`);
+  return { b64, elapsed: (Date.now() - t0) / 1000, model, reqId: ids[0], conversationId: returnedConvId };
+}
+
+/**
+ * 取一个对话当前的叶子节点 id —— 下一轮的 parent_message_id 用它。
+ * 不要从 SSE 里猜 assistant 消息 id，那个不可靠；这里查一次对话最准。
+ */
+export async function getConversationLeaf(conversationId, token) {
+  if (!conversationId) return '';
+  const tk = token || await getAccessToken();
+  const cookie = readCookie();
+  const p = `/backend-api/conversation/${conversationId}`;
+  const r = await fetch(BASE + p, { headers: headers(cookie, tk, { accept: '*/*' }, p) });
+  const text = await r.text();
+  if (!r.ok) throw new Error(`GET conversation ${r.status}: ${text.slice(0, 160)}`);
+  const j = JSON.parse(text);
+  return j.current_node || '';
 }
 
 export const WEB = {
