@@ -1,0 +1,109 @@
+# MSSK 生图中转站 —— 私有部署仓
+
+> 🔒 **私有仓库**：这里包含中转站的全部实现（含网页管线逆向细节），**不要公开**。
+> 团队同学要装技能请去公开仓：[`MSSK-TH/mssk-image2-skill`](https://github.com/MSSK-TH/mssk-image2-skill)
+
+## 一、这套东西是什么
+
+```
+Codex / 生图站 / 技能 CLI
+        │  model = gpt-image-2 或 codex-gpt-image-2
+        ▼
+   new-api（渠道/令牌/计费）
+        │  渠道 #3 → http://imagegen-shim:8899
+        ▼
+   imagegen-shim（把 /v1/images/* 翻译成上游调用）
+        ├─ gpt-image-2        → ① 网页管线(picture_v2) 优先 → ② 原生 /codex/images/* → ③ 老路 /responses
+        └─ codex-gpt-image-2  → ② 原生 → ③ 老路
+        ▼
+   ChatGPT（订阅 OAuth + 网页 cookie 两套凭据）
+```
+
+另外还有一个自建生图站 `image-web`（前端 + SSE 流式出图 + 图片管理），也在这个仓里。
+
+## 二、目录
+
+| 路径 | 内容 |
+|---|---|
+| `shim/server.mjs` | imagegen-shim 主体：`/v1/images/*` → 原生端点 / 老路 / 网页管线分流 |
+| `shim/webpipe.mjs` | **网页管线**（`picture_v2`）：cookie → accessToken → sentinel+PoW → `/f/conversation/prepare` → `/f/conversation` → SSE 取图 |
+| `web/server.mjs` | 生图站后端（登录、会话、SSE、限额、定期清理、图片存储） |
+| `web/public/*` | 生图站前端（零依赖 vanilla JS） |
+| `web/lib/errors.mjs` | 错误分类 + 中文文案（把上游英文代号翻成人话） |
+| `deploy/docker-compose.yml` | 线上在用的 compose（new-api + caddy + image-web + imagegen-shim） |
+| `docs/网页管线-可用实现.md` | **网页管线的完整协议笔记**（踩过的坑、字段、实测数据） |
+| `docs/交接-生图链路与技能-v2.md` | 交接文档（链路、实测表、回滚方法） |
+
+## 三、关键设计（改之前先读）
+
+### 1. 两条生图管线，用模型名分流
+
+| 模型 | 路径 | 特点 |
+|---|---|---|
+| `gpt-image-2` | 网页管线优先，失败回退原生 | 通过率高，慢一点（回退时 +20s） |
+| `codex-gpt-image-2` | 只走原生 `/codex/images/*` | 快，判定更严，不回退 |
+
+### 2. 网页管线的四个生死点（都在 `shim/webpipe.mjs`）
+
+1. **必须带 `Authorization: Bearer <accessToken>`** —— cookie 只是入场券；
+   accessToken 用 `GET /api/auth/session` 换（会自动过期，务必缓存+刷新）。
+2. **端点必须是 `/backend-api/f/conversation`**，且先 `POST /f/conversation/prepare` 拿 `conduit_token`。
+3. **`model` 用账号实际支持的 slug**（走 `/backend-api/models` 的 `default_model_slug`，当前 `gpt-6`）。
+   写死错的值会让**无害提示词也被判违规**。
+4. **surface 必须是 `chat`**：cookie 里的 `oai-chat-surface-mode=work` 会把请求钉在「工作模式」，
+   实测通过率 1/3 vs 聊天模式 3/3。代码里 `normalizeCookie()` 会强制改成 chat（也可由请求参数覆盖）。
+
+### 3. 网页模式的模型/推理档怎么来的
+
+- **聊天模式**：`/backend-api/models` 的 `versions[]`（GPT-6 / GPT-5.6 Sol）+ `intelligence_presets`（即时/中/高）
+- **工作模式**：slug 带 `-wm` 后缀的 7 个模型；推理档 5 档 = `minimal/low/standard/extended/max`
+  （UI 显示 轻度/中/高/极高/max，**没有即时**）
+
+### 4. 凭据
+
+| 用途 | 存放 |
+|---|---|
+| 原生端点（订阅 OAuth） | 由 shim 从 new-api 的 `one-api.db` 读取渠道 #1 的 token（只读，不刷新） |
+| 网页管线 | `/opt/imagegen-shim/web-cookie.txt`（浏览器 cookie 一行，600 权限） |
+
+## 四、部署
+
+```bash
+# 1) 目录（compose 里写死了这几个路径）
+mkdir -p /opt/codex-relay/deploy /opt/imagegen-shim /opt/image-web
+cp deploy/docker-compose.yml /opt/codex-relay/deploy/
+cp -r shim/* /opt/imagegen-shim/
+cp -r web/* /opt/image-web/
+
+# 2) 环境变量
+cp deploy/.env.example /opt/codex-relay/deploy/.env        # 改 ADMIN_USER/ADMIN_PASS_HASH/RELAY_DOMAIN
+cp shim/.env.example /opt/imagegen-shim/.env               # 改 API_KEY / RELAY_TOKEN
+cp web/.env.example /opt/image-web/.env                    # 改 RELAY_TOKEN / ACCESS_PASSWORD
+
+# 3) 网页管线凭据（从已登录的浏览器复制 cookie 到一行）
+$EDITOR /opt/imagegen-shim/web-cookie.txt && chmod 600 /opt/imagegen-shim/web-cookie.txt
+
+# 4) 起
+cd /opt/codex-relay/deploy && docker compose up -d
+```
+
+**new-api 里还要建渠道 #3**（类型 OpenAI，Base URL `http://imagegen-shim:8899`，模型 `gpt-image-2,codex-gpt-image-2`，
+优先级高于订阅渠道），并在 `abilities` / `ModelRatio` 里补一条，否则会报 `No available channel` / `model_price_error`。
+
+## 五、开关与回滚
+
+| 开关 | 作用 |
+|---|---|
+| `WEB_PIPELINE=1/0` | 网页管线总开关（默认 1） |
+| `WEB_MODEL=auto` | 动态取 `default_model_slug`；也可写死 slug |
+| `WEB_COOKIE_FILE` | cookie 文件路径 |
+| `NATIVE_IMAGES=1/0` | 原生端点开关 |
+
+站点侧：`GENERATE_PATH=native|responses`（原生路 / 老路），`IMAGE_MODEL`、`IMAGE_TTL_DAYS=90`。
+
+## 六、⚠️ 本仓不含的东西（都在线上机器上，别提交）
+
+- `web-cookie.txt`（浏览器会话，等效密码）
+- `one-api.db`（new-api 数据库：账号、令牌、渠道密钥）
+- 任何 `.env` 真实值
+- 生图数据目录 `image-web-data/`

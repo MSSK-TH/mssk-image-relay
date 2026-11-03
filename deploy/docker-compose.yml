@@ -1,0 +1,171 @@
+﻿# Codex 团队中转站 — new-api 单机部署编排
+#
+# 设计约束（针对 1C1G 的 DMIT VPS）：
+#   - 数据库用 SQLite（new-api 默认），不装 MySQL/PostgreSQL  -> 省约 500MB
+#   - 不装 Redis（单机不需要；单账号场景下渠道亲和本来就用不到）-> 省约 100MB
+#   - 总内存占用约 250-300MB
+#
+# ⚠️⚠️ 端口规划（重要：这台机器上已有 Xray VPN 占用 443）⚠️⚠️
+#
+#   你的 Xray VLESS + REALITY 监听 443，是生产依赖，本编排绝不碰它。
+#   因此：
+#     - 443  -> 留给 Xray VPN（本编排不映射 443）
+#     - 80   -> Caddy，仅用于 ACME 证书校验 + HTTP 跳转 HTTPS（当前空闲）
+#     - 8443 -> Caddy，中转站正式入口（HTTPS）
+#
+#   安全约束：
+#     - new-api 的 3000 端口只绑定 127.0.0.1，绝不直接暴露公网
+#     - 外部只能通过 Caddy 进来，由 Caddy 自动签发 TLS
+#
+#   队友使用的中继地址形如： https://example.com:8443/v1
+
+services:
+  new-api:
+    image: calciumion/new-api:latest
+    container_name: new-api
+    restart: unless-stopped
+    command: --log-dir /app/logs
+    # ⚠️ 只绑本机回环，由 Caddy 反代。不要改成 3000:3000
+    ports:
+      - "127.0.0.1:3000:3000"
+    volumes:
+      - ./data:/data
+      - ./logs:/app/logs
+    environment:
+      # ---- 数据库：SQLite 单文件，落在挂载卷里，重启不丢 ----
+      - SQLITE_PATH=/data/one-api.db
+      # ---- 不设 SQL_DSN 即为 SQLite 模式 ----
+      # ---- 不设 REDIS_CONN_STRING 即为单机内存缓存模式 ----
+      - TZ=America/Los_Angeles
+      - ERROR_LOG_ENABLED=true
+      - BATCH_UPDATE_ENABLED=true
+      - NODE_NAME=dmit-relay-1
+      # 登录会话上限：默认 50 被自动化登录刷满，调大
+      - USER_SESSION_ACTIVE_LIMIT=500
+      - USER_SESSION_ISSUANCE_LIMIT=2000
+      # 流式无响应超时（秒）。转发长任务时留足余量
+      - STREAMING_TIMEOUT=600
+      # 等待上游响应头超时（秒）
+      - RELAY_RESPONSE_HEADER_TIMEOUT=1800
+      # 单请求体上限（MB），Codex 带图片/大上下文时需要
+      - MAX_REQUEST_BODY_MB=64
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O - http://localhost:3000/api/status | grep -o '\"success\":\\s*true' || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "3"
+
+  caddy:
+    image: caddy:2-alpine
+    container_name: caddy
+    restart: unless-stopped
+    # ⚠️ 注意这里没有 443 —— 443 归 Xray
+    #    80   : ACME HTTP-01 校验 + HTTP 跳转（Caddy 自动处理）
+    #    9443 : 中转站 HTTPS 入口（8443 被 sing-box 占用，改 9443）
+    ports:
+      - "80:80"
+      - "9443:9443"
+      - "9443:9443/udp"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - /opt/mssk/console:/srv/console:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    environment:
+      # 由 deploy.sh 写入 .env
+      - RELAY_DOMAIN=${RELAY_DOMAIN}
+      - ADMIN_USER=${ADMIN_USER}
+      - ADMIN_PASS_HASH=${ADMIN_PASS_HASH}
+    depends_on:
+      - new-api
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "3"
+
+
+  image-web:
+    image: node:22-alpine
+    container_name: image-web
+    restart: unless-stopped
+    working_dir: /app
+    command: ["node", "server.mjs"]
+    expose:
+      - "8787"
+    env_file:
+      - ./image-web.env
+    volumes:
+      - /opt/image-web:/app:ro
+      - ./image-web-data:/data
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "2"
+
+  # ------------------------------------------------------------------
+  # Devin/Windsurf 反代（WindsurfAPI）
+  #   给 DSH 和本中转站提供 Devin 订阅里自带的 DeepSeek 系模型
+  #   （deepseek-v4-pro-{high,max} / deepseek-v4-1-flash-{high,max} / deepseek-v4-flash-{high,max}）
+  #   3003 只在 deploy_default 内网可见；宿主只绑 127.0.0.1，绝不对外。
+  #   代码在 /opt/windsurfapi（只此一份），账号与统计在 /opt/windsurfapi-data。
+  # ------------------------------------------------------------------
+  windsurfapi:
+    image: node:22-alpine
+    container_name: windsurfapi
+    restart: unless-stopped
+    working_dir: /app
+    command: ["node", "src/index.js"]
+    ports:
+      - "127.0.0.1:3003:3003"
+    volumes:
+      - /opt/windsurfapi:/app
+      - /opt/windsurfapi-data:/data
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "2"
+
+  # ------------------------------------------------------------------
+  # imagegen-shim —— 让 Codex 桌面端的内置 image_gen 能出图
+  #
+  # Codex 触发生图时会打 POST /v1/images/generations，但 new-api 的
+  # Codex 订阅渠道(type 57) 适配器里 ConvertImageRequest 是写死的桩函数，
+  # 永远返回 "codex channel: endpoint not supported"。
+  #
+  # 这个 shim 把该端点翻译成已验证可用的 /v1/responses + image_generation 工具，
+  # 再以 type 1(OpenAI 兼容) 渠道挂回 new-api，供 gpt-image-2 使用。
+  # 只在 deploy_default 内网暴露，不发布宿主端口。
+  # ------------------------------------------------------------------
+  imagegen-shim:
+    image: node:22-alpine
+    container_name: imagegen-shim
+    restart: unless-stopped
+    working_dir: /app
+    command: ["node", "server.mjs"]
+    expose:
+      - "8899"
+    env_file:
+      - /opt/imagegen-shim/.env
+    volumes:
+      - /opt/imagegen-shim:/app:ro
+      - /opt/codex-relay/deploy/data:/db:ro
+    environment:
+      - NATIVE_IMAGES=1
+      - RELAY_DB=/db/one-api.db
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "2"
+volumes:
+  caddy_data:
+  caddy_config:
