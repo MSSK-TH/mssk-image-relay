@@ -1,0 +1,138 @@
+﻿# ============================================================================
+#  Caddy 配置 —— MSSK 中转站（前端自定义版）
+# ============================================================================
+#
+#  和原版的区别：
+#    原版：所有路径都转发给 new-api，由 new-api 提供它自带的前端
+#    本版：/ 和页面路径 → 返回我们构建的静态前端（/srv/console）
+#          /api/*、/v1/* → 仍然转发给 new-api（它只当 API 后端）
+#
+#  好处：new-api 镜像保持官方原版，升级不受影响。
+#
+#  端口规划（443 被 Xray VPN 占用，不动它）：
+#    - 9443：中转站正式入口
+#    - 80  ：ACME 校验与跳转
+# ============================================================================
+
+{
+	email admin@{$RELAY_DOMAIN}
+
+	https_port 9443
+	http_port 80
+
+	servers {
+		protocols h1 h2
+	}
+}
+
+{$RELAY_DOMAIN}:9443 {
+	encode zstd gzip
+
+	# ------------------------------------------------------------------
+	# 1. 中继接口（队友用）
+	#    必须放在最前面，且不能加 Basic Auth —— 否则 Codex CLI 用不了。
+	#    鉴权靠 new-api 自己的令牌（Authorization: Bearer sk-xxx）。
+	# ------------------------------------------------------------------
+	handle /v1/* {
+		reverse_proxy new-api:3000 {
+			# SSE 流式响应必须关闭缓冲，否则会卡住不吐字
+			flush_interval -1
+			transport http {
+				read_timeout 1800s
+				write_timeout 1800s
+			}
+		}
+	}
+
+	# ------------------------------------------------------------------
+	# 2. 管理 API（前端调用）
+	#    ⚠️ 绝对不要给这里加 Basic Auth！
+	#       浏览器的 Authorization 头只有一个位置：
+	#       前端要用它传 JWT（Bearer），Caddy 要用它传 Basic。
+	#       两者冲突会导致前端永远登录不上。
+	#       这一层的保护是 new-api 自己的登录 + JWT。
+	# ------------------------------------------------------------------
+	handle /api/* {
+		reverse_proxy new-api:3000 {
+			transport http {
+				read_timeout 600s
+				write_timeout 600s
+			}
+		}
+	}
+
+	# ------------------------------------------------------------------
+	# 3. 额度文件
+	#    由「查周额度.ps1」定时写入 /srv/console/codex-quota.json
+	#    必须显式声明，否则会被下面的 SPA 回退成 index.html
+	# ------------------------------------------------------------------
+	handle /codex-quota.json {
+		root * /srv/console
+		file_server
+		header Cache-Control "no-store"
+	}
+
+	# ------------------------------------------------------------------
+	# 4. 前端（我们构建的静态页）
+	#    try_files 让 /dashboard、/keys 这类前端路由回退到 index.html
+	#    否则用户刷新页面会 404
+	# ------------------------------------------------------------------
+	handle {
+		root * /srv/console
+		try_files {path} /index.html
+		file_server
+	}
+
+	# ------------------------------------------------------------------
+	# 访问日志
+	# ------------------------------------------------------------------
+	log {
+		output file /data/access.log {
+			roll_size 20MB
+			roll_keep 5
+		}
+		format json
+	}
+}
+
+# ============================================================================
+#  改动说明（相对原 Caddyfile）
+# ============================================================================
+#
+#  ① 删掉了 @admin 那段 Basic Auth
+#     原因：新前端有自己的登录页，再弹一次浏览器 Basic Auth 是双重输入；
+#           而且 Authorization 头冲突会让前端登录失败。
+#     如果你仍想要这一层，可以在 handle /api/* 之外单独加，
+#     但**不要**覆盖 /api/*。
+#
+#  ② 新增 handle { root * /srv/console ... }
+#     原来这里是 reverse_proxy new-api:3000（即 new-api 自带前端）。
+#
+#  ③ 新增 handle /codex-quota.json
+#     周额度文件，由脚本生成。
+#
+#  ④ docker-compose.yml 需要加一个卷：
+#       caddy:
+#         volumes:
+#           - ./Caddyfile:/etc/caddy/Caddyfile:ro
+#           - ./console:/srv/console:ro        # ← 新增
+# ============================================================================
+
+# ---- MSSK 生图站（由 enable-image-site.sh 追加）----
+image.example.com:9443 {
+	encode zstd gzip
+	reverse_proxy image-web:8787 {
+		flush_interval -1
+		transport http {
+			read_timeout 900s
+			write_timeout 900s
+		}
+	}
+	log {
+		output file /data/image-access.log {
+			roll_size 10MB
+			roll_keep 2
+		}
+		format json
+	}
+}

@@ -1,4 +1,4 @@
-﻿# MSSK 生图中转站 —— 私有部署仓
+# MSSK 生图中转站 —— 私有部署仓
 
 > 🔒 **私有仓库**：这里包含中转站的全部实现（含网页管线逆向细节），**不要公开**。
 > 团队同学要装技能请去公开仓：[`MSSK-TH/mssk-image-skill`](https://github.com/MSSK-TH/mssk-image-skill)
@@ -107,3 +107,52 @@ cd /opt/codex-relay/deploy && docker compose up -d
 - `one-api.db`（new-api 数据库：账号、令牌、渠道密钥）
 - 任何 `.env` 真实值
 - 生图数据目录 `image-web-data/`
+## 七、这个仓库**包含什么 / 不包含什么**（容易搞混，明确一下）
+
+### ✅ 包含（我们自己的东西）
+
+| 路径 | 说明 |
+|---|---|
+| `shim/` | imagegen-shim 全部源码（含网页管线 `webpipe.mjs`） |
+| `web/` | 生图站全部源码（后端 + 前端 + 错误文案） |
+| `deploy/docker-compose.yml` | **整台 VPS 的编排**：new-api + caddy + image-web + imagegen-shim + windsurfapi |
+| `deploy/Caddyfile` | 反代配置（9443 入口、SSE 不缓冲、/srv/console 静态前端） |
+| `deploy/deploy.sh` / `harden.sh` | 部署与加固脚本（**只读 env，无硬编码密钥**） |
+| `docs/` | 网页管线协议笔记 + 交接文档 |
+
+### ❌ 不包含（不要找，也不该放进来）
+
+| 东西 | 为什么 |
+|---|---|
+| **new-api 本体** | 第三方镜像 `calciumion/new-api:latest`，直接用官方版，不 fork 不改 |
+| **windsurfapi 源码** | 独立项目，代码在 VPS `/opt/windsurfapi`（本仓只通过 compose 引用它） |
+| `one-api.db` | 数据库：渠道密钥、令牌、账号全在里面 |
+| `web-cookie.txt` | 浏览器会话（等效密码） |
+| 任何 `.env` 真值 | 只放 `.env.example` 占位 |
+| `data/`、`image-web-data/` | 运行数据与用户图片 |
+
+### 所以"中转站"具体指谁
+
+```
+中转站 = new-api（第三方）+ 我们的 shim（图片翻译层）+ Caddy（入口）
+         └─ new-api 本身不在本仓；它怎么建渠道、怎么配价，写在第八节
+```
+
+## 八、new-api 侧要手工做的事（无法用代码替代）
+
+1. 起容器后进管理台（`ADMIN_USER` / `ADMIN_PASS_HASH` 对应口令），建**渠道 #3**：
+   - 类型：OpenAI（type=1）
+   - Base URL：`http://imagegen-shim:8899`
+   - 密钥：`API_KEY`（shim `.env` 里那个 `sk-shim-...`）
+   - 模型：`gpt-image-2,codex-gpt-image-2`
+   - 优先级：**高于订阅渠道**（例如 10 vs 0）
+2. 让这个模型能路由：`abilities` 表要有对应行（或在管理台"渠道→编辑→保存"触发重建）：
+   ```sql
+   insert into abilities("group", model, channel_id, enabled, priority, weight, tag)
+   values ('default','codex-gpt-image-2',3,1,10,1,null);
+   ```
+3. 定价（否则报 `model_price_error`）：在 `options.ModelRatio` 里加
+   ```json
+   "codex-gpt-image-2": 3
+   ```
+   （实测 `gpt-image-2` 每次扣 quota 3，倍率取 3 与之一致）
