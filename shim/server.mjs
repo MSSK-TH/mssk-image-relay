@@ -874,6 +874,11 @@ const server = http.createServer(async (req, res) => {
         else if (part.name === 'n') n = Number(part.body.toString('utf8')) || 1;
         else if (part.name === 'background') reqBackground = part.body.toString('utf8').trim();
         else if (part.name === 'web_conv_key') webConvKey = part.body.toString('utf8').trim();
+        // 【2026-11-04】multipart 分支以前只认 web_conv_key，web_mode/web_model/web_effort
+        // 全被丢掉 → 参考图的请求永远是 web=chat/auto，用户在界面上选的模型对改图无效。
+        else if (part.name === 'web_mode') webMode = part.body.toString('utf8').trim();
+        else if (part.name === 'web_model') webModel = part.body.toString('utf8').trim();
+        else if (part.name === 'web_effort') webEffort = part.body.toString('utf8').trim();
         // mask：目前只记日志不转发 —— 原生契约是否支持遮罩我们还没验证过（别假装支持）。
         else if (part.name === 'mask') log('   ℹ️ 收到 mask 字段（当前不转发，见 docs）');
       }

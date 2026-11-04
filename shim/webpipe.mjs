@@ -107,6 +107,16 @@ function headers(cookie, token, extra = {}, targetPath = '') {
   return { ...h, ...extra };
 }
 
+// 【2026-11-04】读 JWT 自己的 exp。不能拿 /api/auth/session 的 j.expires 当缓存寿命 ——
+// 那是**会话**有效期（本例给到 2027-02），而 accessToken 这个 JWT 早在 11-01 就过期了，
+// 结果缓存一直认为自己有效，每次请求都拿一个死 token 去撞 401。
+function jwtExpMs(tok) {
+  try {
+    const p = JSON.parse(Buffer.from(String(tok).split('.')[1], 'base64url').toString('utf8'));
+    return p?.exp ? p.exp * 1000 : 0;
+  } catch { return 0; }
+}
+
 async function getAccessToken(force = false) {
   if (!force && tokenCache.value && Date.now() < tokenCache.expires - 60000) return tokenCache.value;
   const cookie = readCookie();
@@ -123,6 +133,13 @@ async function getAccessToken(force = false) {
     tok = /"accessToken":"(.+?)"/.exec(text)?.[1] || '';
   }
   if (!tok) throw new Error('cookie 无效或未登录（/api/auth/session 没返回 accessToken）');
+
+  const jwtExp = jwtExpMs(tok);
+  if (jwtExp) exp = Math.min(exp, jwtExp);
+  if (jwtExp && jwtExp < Date.now()) {
+    log(`⚠️⚠️ accessToken 已于 ${new Date(jwtExp).toISOString()} 过期（cookie 要重新导出）`
+      + `，网页管线现在必然 401，全部会回退原生端点`);
+  }
   tokenCache = { at: Date.now(), value: tok, expires: exp };
   return tok;
 }
@@ -434,6 +451,25 @@ export async function generateViaWeb({
   }
   log(`上传 ${refs.length} 张参考图完毕`);
 
+  // 【2026-11-04】参考图的 file_id 会作为 asset_pointer 出现在 SSE / 对话里，
+  // 而且**排在我们生成的那张图前面**。以前直接用 ids[0] → 把用户上传的参考图当成果返回
+  // （实测：610x1138、68KB，正是用户那张 0.07MB 的参考图）。
+  // 这里记下来，后面从候选里排除。
+  const refFileIds = new Set(refs.map((r) => r.file_id).filter(Boolean));
+
+  // 续接对话时，对话里本来就有的图（上一轮的成果）也不能当成这一轮的
+  let preexisting = new Set();
+  if (conversationId) {
+    try { preexisting = new Set(await assetsInConversation(conversationId, token)); } catch { /* 拉不到就算了 */ }
+  }
+  /** 从候选里挑出"这次真正生成的"那张：排除参考图、排除上一轮已有的，取最新 */
+  const pickResult = (list) => {
+    const noRefs = list.filter((id) => !refFileIds.has(id));
+    const fresh = noRefs.filter((id) => !preexisting.has(id));
+    const pool = fresh.length ? fresh : noRefs;
+    return pool.length ? pool[pool.length - 1] : '';
+  };
+
   const sentinel = await chatRequirements(token);
   log(`sentinel persona=${sentinel.persona} turnstile=${sentinel.turnstile}（未强制就无需浏览器）`);
 
@@ -503,22 +539,41 @@ export async function generateViaWeb({
   const keepAlive = () => { clearTimeout(idle); idle = setTimeout(() => ac.abort(new Error('idle')), IDLE_MS); };
 
   let text = '';
+  let bodyModel = model;
   try {
-    const r = await fetch(BASE + p, {
-      method: 'POST',
-      headers: headers(cookie, token, {
-        ...sentinel.hdrs,
-        'content-type': 'application/json',
-        accept: 'text/event-stream',
-        'x-conduit-token': conduit,
-        'x-oai-turn-trace-id': crypto.randomUUID(),
-      }, p),
-      body: JSON.stringify(body),
-      signal: ac.signal,
-    });
-    if (!r.ok) {
-      const t = await r.text();
-      throw new Error(`conversation HTTP ${r.status}: ${t.slice(0, 240)}`);
+    let r;
+    // 【2026-11-04】422 = 上游判定请求体非法。实测原因之一是 model slug 这个账号不认
+    // （比如显式传 gpt-6-instant）。这种情况不该直接判死退回原生 ——
+    // 先用账号默认模型重试一次，能出图就走网页管线。
+    for (let attempt = 0; ; attempt++) {
+      body.model = bodyModel;
+      r = await fetch(BASE + p, {
+        method: 'POST',
+        headers: headers(cookie, token, {
+          ...sentinel.hdrs,
+          'content-type': 'application/json',
+          accept: 'text/event-stream',
+          'x-conduit-token': conduit,
+          'x-oai-turn-trace-id': crypto.randomUUID(),
+        }, p),
+        body: JSON.stringify(body),
+        signal: ac.signal,
+      });
+      if (r.ok) break;
+      const t422 = await r.text();
+      if (r.status === 422) {
+        log(`  [debug] 422 请求体: ${JSON.stringify(body).slice(0, 700)}`);
+      }
+      if (r.status === 422 && attempt === 0 && bodyModel !== 'auto') {
+        const auto = await resolveModel(token).catch(() => '');
+        if (auto && auto !== bodyModel) {
+          log(`  conversation 422（${t422.slice(0, 60).replace(/\s+/g, ' ')}…）`
+            + ` → model=${bodyModel} 不被接受，改用账号默认 ${auto} 重试`);
+          bodyModel = auto;
+          continue;
+        }
+      }
+      throw new Error(`conversation HTTP ${r.status}: ${t422.slice(0, 240)}`);
     }
     const dec = new TextDecoder();
     for await (const chunk of r.body) {
@@ -536,11 +591,18 @@ export async function generateViaWeb({
   ])];
   const returnedConvId = (/"conversation_id"\s*:\s*"([A-Za-z0-9_-]+)"/.exec(text) || [])[1] || conversationId || '';
 
-  // 【2026-11-03】SSE 结束了但没带图 —— 先别急着判失败。
+  if (ids.length) {
+    const chosen = pickResult(ids);
+    if (chosen && chosen !== ids[0]) {
+      log(`  候选 ${ids.length} 个，排除参考图/上一轮后选中 ${chosen.slice(0, 12)}`);
+    }
+  }
+
+  // 【2026-11-03】SSE 结束时"只有参考图/没有新图" —— 先别急着判失败。
   // thinking 档的对话会在后台继续画，图最后落在对话里（实测 SSE 4s 结束、41s 才出图）。
   // 这里按 convId 轮询对话把图补捞回来，避免"误判失败 → 回退原生 → 又画一张"。
-  if (!ids.length && returnedConvId) {
-    log(`SSE 结束时没有图，开始从对话补捞（最多 ${Math.round(CONV_RECOVER_MS / 1000)}s）conv=${returnedConvId.slice(0, 8)}`);
+  if (!pickResult(ids) && returnedConvId) {
+    log(`SSE 结束时没有新图，开始从对话补捞（最多 ${Math.round(CONV_RECOVER_MS / 1000)}s）conv=${returnedConvId.slice(0, 8)}`);
     const deadline = Date.now() + CONV_RECOVER_MS;
     while (Date.now() < deadline) {
       await new Promise((r) => setTimeout(r, 4000));
@@ -549,11 +611,12 @@ export async function generateViaWeb({
       } catch (e) {
         log(`  补捞查询失败：${String(e.message).slice(0, 80)}`);
       }
-      if (ids.length) { log(`  ✅ 补捞到图（等了 ${((Date.now() - t0) / 1000).toFixed(1)}s）`); break; }
+      if (pickResult(ids)) { log(`  ✅ 补捞到图（等了 ${((Date.now() - t0) / 1000).toFixed(1)}s）`); break; }
     }
   }
 
-  if (!ids.length) {
+  const picked = pickResult(ids);
+  if (!picked) {
     // 没有图 → 把模型的话原样抛出（内容政策/其他）
     const said = [...text.matchAll(/"parts":\["((?:[^"\\]|\\.)*)"/g)]
       .map((m) => { try { return JSON.parse(`"${m[1]}"`); } catch { return ''; } })
@@ -564,10 +627,10 @@ export async function generateViaWeb({
     });
   }
 
-  const { b64, bytes } = await downloadAsset(token, ids[0]);
+  const { b64, bytes } = await downloadAsset(token, picked);
   log(`✅ 网页管线出图 ${bytes ? Math.round(bytes / 1024) + 'KB' : ''} 用时 ${((Date.now() - t0) / 1000).toFixed(1)}s`
     + `${returnedConvId ? ` conv=${returnedConvId.slice(0, 8)}` : ''}`);
-  return { b64, elapsed: (Date.now() - t0) / 1000, model, reqId: ids[0], conversationId: returnedConvId };
+  return { b64, elapsed: (Date.now() - t0) / 1000, model, reqId: picked, conversationId: returnedConvId };
 }
 
 /**
