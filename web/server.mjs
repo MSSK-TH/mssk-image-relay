@@ -29,6 +29,11 @@ const requireCjs = createRequire(import.meta.url);
 let sharp = null;
 try {
   sharp = requireCjs('sharp');
+  // 【2026-11-04】libvips 默认按 CPU 数开线程池，转一张 1600px 的 WebP 会同时铺满几个
+  // worker，内存冲到 300M+，把容器自己的 mem_limit 顶爆（实测 OOM 8 次，
+  // 内核日志里就是 "libvips worker invoked oom-killer"）。
+  // 限到 1：转换慢一点无所谓（单张几十毫秒），但峰值内存减半。
+  sharp.concurrency(1);
 } catch {
   sharp = null;
 }
