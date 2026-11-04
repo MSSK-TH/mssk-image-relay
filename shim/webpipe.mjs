@@ -37,6 +37,15 @@ const WALL_MS = Number(process.env.WEB_WALL_MS || 900000);
 // 起因：用 thinking 档（如 gpt-6-thinking）时，SSE 4 秒就结束且不带图，
 // 但对话其实还在后台继续画（实测 41 秒后才出图）→ 我们误判失败 → 回退原生又画了一张。
 const CONV_RECOVER_MS = Number(process.env.WEB_CONV_RECOVER_MS || 150000);
+// 【2026-11-04】上游风控冷却。
+// 实测文档：连续建对话后 chatgpt.com 会回
+//   403 {"detail":"Unusual activity has been detected from your device..."}
+// 或者 422 {"detail":"Invalid conversation body"}（同一个风控，换个马甲）。
+// 撞上之后如果还每单都去试，一是每单白等十几秒，二是把账号越踩越深。
+// 这里记一个冷却窗口，窗口内直接跳过网页管线、立刻走原生。
+const COOLDOWN_MS = Number(process.env.WEB_COOLDOWN_MS || 20 * 60000);
+let upstreamBlockUntil = 0;
+let upstreamBlockReason = '';
 
 const log = (...a) => console.log('[webpipe]', ...a);
 
@@ -441,6 +450,14 @@ export async function generateViaWeb({
   parentMessageId = '',
 }) {
   const t0 = Date.now();
+  // 冷却窗口内直接跳过：省掉每单十几秒的无谓等待，也不继续踩上游风控
+  if (Date.now() < upstreamBlockUntil) {
+    const left = Math.ceil((upstreamBlockUntil - Date.now()) / 60000);
+    throw Object.assign(
+      new Error(`网页管线冷却中（${upstreamBlockReason}，还剩约 ${left} 分钟）`),
+      { web: true, cooldown: true, definitive: true, upstream: true },
+    );
+  }
   let token = await getAccessToken();
   const model = modelOverride || await resolveModel(token);
 
@@ -561,8 +578,13 @@ export async function generateViaWeb({
       });
       if (r.ok) break;
       const t422 = await r.text();
-      if (r.status === 422) {
-        log(`  [debug] 422 请求体: ${JSON.stringify(body).slice(0, 700)}`);
+      // 上游风控：这两种状态码都是同一件事（403 Unusual activity / 422 Invalid conversation body）。
+      // 记冷却窗口，别继续踩。
+      if ((r.status === 403 || r.status === 422) && /Unusual activity|Invalid conversation body/i.test(t422)) {
+        const why = /Unusual activity/i.test(t422) ? '上游风控 Unusual activity' : '上游 422 Invalid conversation body';
+        upstreamBlockUntil = Date.now() + COOLDOWN_MS;
+        upstreamBlockReason = why;
+        log(`  ⛔ ${why} → 网页管线冷却 ${Math.round(COOLDOWN_MS / 60000)} 分钟，期间直接走原生端点`);
       }
       if (r.status === 422 && attempt === 0 && bodyModel !== 'auto') {
         const auto = await resolveModel(token).catch(() => '');

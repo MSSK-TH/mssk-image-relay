@@ -991,7 +991,13 @@ const server = http.createServer(async (req, res) => {
           return w;
         }
       } catch (e) {
-        log(`   ↩️ 网页管线失败（${String(e.message).slice(0, 140)}）→ 切原生端点`);
+        // 【2026-11-04】措辞分清两件事：
+        //   · 冷却中 = 已知的上游风控窗口，属于"计划内降级"，不是故障
+        //   · 其他   = 真·失败
+        // 用户侧一律无感（原生照常出图），所以日志要写清楚是降级还是故障。
+        const msg = String(e.message).slice(0, 140);
+        if (e.cooldown) log(`   ⏸️ 降级（计划内）：${msg} → 用原生端点出图`);
+        else log(`   ⚠️ 降级：网页管线不可用（${msg}）→ 用原生端点出图，用户侧无感`);
       }
     }
     // ② 原生端点（订阅 OAuth）
