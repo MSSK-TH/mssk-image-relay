@@ -19,6 +19,7 @@
  */
 
 import crypto from 'node:crypto';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -43,13 +44,198 @@ const CONV_RECOVER_MS = Number(process.env.WEB_CONV_RECOVER_MS || 150000);
 // 或者 422 {"detail":"Invalid conversation body"}（同一个风控，换个马甲）。
 // 撞上之后如果还每单都去试，一是每单白等十几秒，二是把账号越踩越深。
 // 这里记一个冷却窗口，窗口内直接跳过网页管线、立刻走原生。
-const COOLDOWN_MS = Number(process.env.WEB_COOLDOWN_MS || 20 * 60000);
+// 冷却时长：实测这类限制几十秒~两三分钟就能过，20 分钟太狠了 ——
+// 而且冷却一到期就又去试，试失败又续 20 分钟，会把系统长期锁在降级状态。
+const COOLDOWN_MS = Number(process.env.WEB_COOLDOWN_MS || 120000);
 let upstreamBlockUntil = 0;
 let upstreamBlockReason = '';
 
 const log = (...a) => console.log('[webpipe]', ...a);
+/** 短 id：头 8 + 尾 6。sediment/file-service 的 id 前缀都一样，只截前 10 位看不出区别 */
+const sid = (id) => {
+  const s = String(id || '');
+  return s.length <= 16 ? s : s.slice(0, 8) + '..' + s.slice(-6);
+};
+/** 去掉 sediment:// / file-service:// 前缀和 # 之后的变体后缀 */
+const stripId = (raw) => String(raw || '')
+  .replace(/^sediment:\/\//, '').replace(/^file-service:\/\//, '').split('#')[0];
+/**
+ * speed 变体指针里真正的文件 id：
+ *   sediment://6e48d0196dcb48d#file_00000000aac881f888bfe5496e97aee9#speed_1.5 → file_0000...aee9
+ * 【2026-11-06 实测】8 档变体全部指向同一个文件，速度只是客户端时序参数；
+ * 直接把变体前缀当 asset 去下载会 200 + file_not_found。
+ */
+const fileIdFromPointer = (raw) => {
+  const segs = String(raw || '').replace(/^sediment:\/\//, '').split('#');
+  return segs.find((x) => /^file[-_]/.test(x)) || segs[0] || '';
+};
 
 // ---------------------------------------------------------------- 凭据
+// ---------------------------------------------------------------- 号池
+const COOKIE_DIR = process.env.WEB_COOKIE_DIR || '/app/cookies';
+// 【2026-11-06】20 分钟太长：上游这类限制实测几十秒~几分钟就过，冷却一到期又去试、试失败又续 20 分钟，
+// 会把系统长期锁在"降级原生"的状态（网页管线明明能用却被自己关掉）。改成 5 分钟。
+const COOKIE_BLOCK_MS = Number(process.env.WEB_COOKIE_BLOCK_MS || 5 * 60 * 1000);
+
+const pool = { files: [], blocked: {}, idx: 0, current: '', cache: {} };
+
+/**
+ * 【2026-11-06】每个请求绑定自己的号（真正的并发隔离）。
+ * 事故：pool.current 是全局单变量，readCookie() 在 generateViaWeb 里被调用 8 次以上，
+ * 两个请求（a/b）并发时 A 的 token 可能配上 B 的 cookie → 上游看到会话/设备不匹配
+ * → 422 Invalid conversation body。表现就是"一个成功、一个 422"。
+ * 现在用 AsyncLocalStorage 把号钉在本次请求的异步上下文里，所有中途读 cookie 的地方都读它。
+ */
+const accountCtx = new AsyncLocalStorage();
+const currentAccount = () => {
+  const st = accountCtx.getStore();
+  return (st && st.cookieName) || pool.current || '';
+};
+
+/**
+ * 【2026-11-06】新建对话硬闸（由"测试把账号刷出 20+ 个对话"的事故而来）。
+ * 光靠人自觉不够 —— 下面任何一条超了就直接拒绝"新建"，并要求调用方续接已有对话。
+ *   · 同一个号：10 分钟内最多 2 个新对话（真人也就这个量级）
+ *   · 同一个号：1 小时内最多 12 个
+ *   · 所有号合计：10 分钟内最多 4 个（熔断，防止多号一起刷）
+ * 续接对话（带 conversation_id）永远不受限。
+ */
+// ── 节奏熔断：[2026-11-06] 专门用来锁"程序化连发新建对话"这种测试行为 ──
+// 真人：开一个新对话要打字，两次新建之间至少几秒；同一个号更不可能 5 秒内连开两个。
+// 脚本：curl 一秒钟能打三个 556 → 这正是把账号刷出 20+ 个对话、并诱发 422 的原因。
+// 触发后只冻结"新建对话"，已有对话继续用不受影响 —— 真人几乎不可能碰到。
+// 【2026-11-06 按用户口径修正】判定标准 = **1 秒内出现 3 个"新建对话"**（脚本特征）。
+// 真人再快也只能 1 秒内点 1~2 次；3 个/秒只有压测脚本做得到。
+const TRIP_WINDOW_MS = Number(process.env.WEB_NEW_CONV_TRIP_WINDOW_MS || 1000);
+const TRIP_COUNT = Number(process.env.WEB_NEW_CONV_TRIP_COUNT || 3);
+// 分流：最多同时跑几个"新建对话"（= 号池数量）；超出的排队等空号
+const NEW_CONV_WAIT_MS = Number(process.env.WEB_NEW_CONV_WAIT_MS || 180000);
+const BREAKER_MS = Number(process.env.WEB_NEW_CONV_BREAKER_MS || 30 * 60 * 1000); // 熔断时长
+
+let breakerUntil = 0;                 // 新建对话熔断到期时间
+let breakerReason = '';
+const lastNewConvByAccount = new Map(); // 号 -> 上次新建时间戳
+
+const breakerLeftS = () => (breakerUntil > Date.now() ? Math.ceil((breakerUntil - Date.now()) / 1000) : 0);
+
+/**
+ * 【2026-11-06】新建对话分流：
+ *   1 个请求 → 有空号就给空号；2 个 → a 一个 b 一个（不同 cookie 并行是安全的）；
+ *   第 3 个 → 等 a/b 里先空出来的那个（排队，不并发堆在同一个号上）。
+ * busy 集合保证"同一个号同一时刻只有一个新建对话在跑"。
+ */
+const newConvBusy = new Set();
+const convAttempts = [];   // 最近 1 秒内的新建请求到达时间（熔断判定用）
+
+function assertNotBotBurst() {
+  const now = Date.now();
+  while (convAttempts.length && now - convAttempts[0] > TRIP_WINDOW_MS) convAttempts.shift();
+  convAttempts.push(now);
+  if (convAttempts.length >= TRIP_COUNT) {
+    breakerUntil = now + BREAKER_MS;
+    breakerReason = `${TRIP_WINDOW_MS / 1000} 秒内建出 ${convAttempts.length} 个新对话（真人做不到，脚本特征）`;
+    log(`  🛑🛑 ${breakerReason} → 冻结新建 ${Math.round(BREAKER_MS / 60000)} 分钟`);
+    throw Object.assign(
+      new Error(`新建对话被拒绝：${breakerReason}。已有对话不受影响`),
+      { convQuota: true, web: true, definitive: true, code: 'new_conversation_burst' },
+    );
+  }
+}
+
+async function acquireAccountForNewConv() {
+  if (breakerLeftS() > 0) {
+    throw Object.assign(
+      new Error(`新建对话被拒绝：熔断中（${breakerReason}），还剩 ${breakerLeftS()}s。已有对话不受影响`),
+      { convQuota: true, web: true, definitive: true, code: 'new_conversation_limited' },
+    );
+  }
+  const deadline = Date.now() + NEW_CONV_WAIT_MS;
+  let waited = 0;
+  for (;;) {
+    const now = Date.now();
+    const files = listPool().filter((f) => (pool.blocked[f] || 0) <= now && !newConvBusy.has(f));
+    if (files.length) {
+      // 优先挑"最久没被用过"的号，避免总压在一个号上
+      const pickName = files.slice().sort((x, y) => (lastNewConvByAccount.get(x) || 0) - (lastNewConvByAccount.get(y) || 0))[0];
+      newConvBusy.add(pickName);
+      lastNewConvByAccount.set(pickName, now);
+      pool.current = pickName;
+      try {
+        // 【2026-11-06】判定点 = "真的新建了"这一刻：a 一个、b 一个（1 秒内 2 个）是正常的；
+        // 1 秒内建出第 3 个才不可能由真人产生 → 熔断。
+        assertNotBotBurst();
+      } catch (e) {
+        newConvBusy.delete(pickName);   // 熔断时把占位还回去
+        pool.current = '';
+        throw e;
+      }
+      if (waited > 1000) log(`  ⏳ 新建对话排队 ${(waited / 1000).toFixed(1)}s → 轮到 ${pickName.replace('.txt', '')}`);
+      else log(`  🔀 新建对话分流 → ${pickName.replace('.txt', '')}（忙着的号：${[...newConvBusy].filter((x) => x !== pickName).map((x) => x.replace('.txt', '')).join(',') || '无'}）`);
+      return pickName;
+    }
+    if (now > deadline) {
+      throw Object.assign(
+        new Error(`新建对话排队超时（${Math.round(NEW_CONV_WAIT_MS / 1000)}s 内没有空号）。请稍后再试，或续接已有对话`),
+        { convQuota: true, web: true, definitive: true, code: 'new_conversation_queue_timeout' },
+      );
+    }
+    await new Promise((r) => setTimeout(r, 250));
+    waited = Date.now() - (deadline - NEW_CONV_WAIT_MS);
+  }
+}
+
+function releaseNewConvAccount(name) {
+  if (name) newConvBusy.delete(name);
+}
+
+
+function listPool() {
+  try {
+    return fs.readdirSync(COOKIE_DIR).filter((f) => f.endsWith('.txt')).sort();
+  } catch { return []; }
+}
+
+// 轮询挑一个没冷却的号；全部冷却时挑最早解冻的
+function poolPick() {
+  const files = listPool();
+  if (!files.length) return '';
+  const now = Date.now();
+  for (let i = 0; i < files.length; i++) {
+    const name = files[(pool.idx + i) % files.length];
+    if ((pool.blocked[name] || 0) <= now) {
+      pool.idx = (pool.idx + i + 1) % files.length;
+      pool.current = name;
+      log(`  号池：${name.replace('.txt', '')}（共 ${files.length} 个号）`);
+      return name;
+    }
+  }
+  const name = files.slice().sort((a, b) => (pool.blocked[a] || 0) - (pool.blocked[b] || 0))[0];
+  pool.current = name;
+  return name;
+}
+
+function readCookieByName(name) {
+  const c = pool.cache[name];
+  if (c && Date.now() - c.at < 30000) return c.value;
+  const raw = fs.readFileSync(path.join(COOKIE_DIR, name), 'utf8').trim();
+  const v = normalizeCookie(raw);
+  pool.cache[name] = { at: Date.now(), value: v };
+  return v;
+}
+
+export function markCookieBlocked(ms = COOKIE_BLOCK_MS, reason = '') {
+  // 【2026-11-06】只冷却"本次请求真正用的那个号"，不误伤别人
+  const name = currentAccount();
+  if (!name) return;
+  pool.blocked[name] = Date.now() + ms;
+  log(`  🚫 号 ${name.replace('.txt', '')} 冷却 ${Math.round(ms / 60000)} 分钟${reason ? '（' + reason + '）' : ''}`);
+  if (pool.current === name) pool.current = '';
+}
+
+export function getCookiePoolState() {
+  return { files: listPool(), blocked: { ...pool.blocked }, current: pool.current };
+}
+
 let cookieCache = { at: 0, value: '' };
 
 /**
@@ -77,14 +263,17 @@ function normalizeCookie(raw) {
 }
 
 function readCookie() {
-  if (Date.now() - cookieCache.at < 30000 && cookieCache.value) return cookieCache.value;
-  const p = path.resolve(COOKIE_FILE);
-  const raw = fs.readFileSync(p, 'utf8').trim();
-  cookieCache = { at: Date.now(), value: normalizeCookie(raw) };
-  return cookieCache.value;
+  const name = currentAccount();
+  if (!name) {
+    // 号池为空时回退单文件
+    const p = path.resolve(COOKIE_FILE);
+    const raw = fs.readFileSync(p, 'utf8').trim();
+    return normalizeCookie(raw);
+  }
+  return readCookieByName(name);
 }
 
-let tokenCache = { at: 0, value: '', expires: 0 };
+const tokenCache = new Map();
 function deviceId(cookie) {
   return /oai-did=([0-9a-f-]+)/.exec(cookie)?.[1] || crypto.randomUUID();
 }
@@ -127,7 +316,9 @@ function jwtExpMs(tok) {
 }
 
 async function getAccessToken(force = false) {
-  if (!force && tokenCache.value && Date.now() < tokenCache.expires - 60000) return tokenCache.value;
+  const _cname = currentAccount();   // 【2026-11-06】token 必须与本次请求的号一致
+  const _tc = tokenCache.get(_cname);
+  if (!force && _tc && _tc.value && Date.now() < _tc.expires - 60000) return _tc.value;
   const cookie = readCookie();
   const r = await fetch(`${BASE}/api/auth/session`, { headers: headers(cookie, '') });
   const text = await r.text();
@@ -149,7 +340,7 @@ async function getAccessToken(force = false) {
     log(`⚠️⚠️ accessToken 已于 ${new Date(jwtExp).toISOString()} 过期（cookie 要重新导出）`
       + `，网页管线现在必然 401，全部会回退原生端点`);
   }
-  tokenCache = { at: Date.now(), value: tok, expires: exp };
+  tokenCache.set(_cname, { value: tok, expires: exp });
   return tok;
 }
 
@@ -402,10 +593,222 @@ async function prepare(token, sentinel, prompt, parts, model) {
     body: JSON.stringify(body),
   });
   const text = await r.text();
-  if (!r.ok) throw new Error(`prepare HTTP ${r.status}: ${text.slice(0, 200)}`);
+  if (!r.ok) {
+    log(`  [METRIC] prepare HTTP ${r.status} | model=${model} | parts=${parts.length} | bodyLen=${JSON.stringify(body).length} | resp=${String(text).slice(0, 140).replace(/\s+/g, ' ')}`);
+    throw new Error(`prepare HTTP ${r.status}: ${text.slice(0, 200)}`);
+  }
   const conduit = JSON.parse(text).conduit_token || '';
   if (!conduit) throw new Error('prepare 没返回 conduit_token');
   return conduit;
+}
+
+// 【2026-11-06】对话 JSON 统一入口：调用方可以只拉一次，解析/诊断/GIF 挑选共用。
+async function fetchConversationJson(token, conversationId) {
+  if (!conversationId) return null;
+  const cookie = readCookie();
+  const p = `/backend-api/conversation/${conversationId}`;
+  const r = await fetch(BASE + p, { headers: headers(cookie, token, { accept: '*/*' }, p) });
+  if (!r.ok) throw new Error(`GET conversation HTTP ${r.status} conv=${conversationId.slice(0, 8)}`);
+  return await r.json();
+}
+
+/**
+ * 【2026-11-06】这一轮是否已经结束 —— 用上游自己的信号，而不是我们数字数。
+ * 实测对话里：收尾的 assistant 节点 message.end_turn === true 且 metadata.is_complete === true，
+ * 且 conversation.current_node 指向它；中间节点都是 end_turn=false。
+ */
+/**
+ * 【2026-11-06】从提示词 + 请求参数推算"用户要几张"（仅用于日志与等待策略，不参与停止判断）。
+ * 注意：n 必须由调用方传进来 —— 上一版直接引用 n，在 webpipe 里是未定义变量，
+ * 一算就 ReferenceError，导致整条网页管线抛错降级到 codex 端点（用户拿到的是静态 PNG）。
+ */
+function requestedCount(prompt, n = 1) {
+  const txt = String(prompt || '');
+  const QTY = '(?:张|个|份|套|组|幅|枚|款)';
+  const CN = { 一: 1, 两: 2, 二: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9, 十: 10 };
+  let fromPrompt = 0;
+  const digits = new RegExp('(\\d+)\\s*' + QTY).exec(txt);
+  if (digits) fromPrompt = Number(digits[1]);
+  if (!fromPrompt) {
+    // "两个/三张…" 这类中文数量词（之前只认阿拉伯数字，"设计两个gif" 被算成 1）
+    const cn = new RegExp('([一两二三四五六七八九十])\\s*' + QTY).exec(txt);
+    if (cn) fromPrompt = CN[cn[1]] || 0;
+  }
+  const fromParam = Number(n) > 1 ? Number(n) : 0;
+  return Math.max(1, Math.min(8, fromPrompt || fromParam || 1));
+}
+
+/**
+ * 【2026-11-06】"盯对话"策略（纯函数，可单测）。
+ * 上一版在这段里引用了前面被删掉的变量 wantMatch → ReferenceError，
+ * 把整条网页管线炸掉（表现：站内报 web_pipeline_bug，上游其实在正常画）。
+ */
+function drainPlan(prompt, n = 1) {
+  const wantN = requestedCount(prompt, n);
+  const multiHint = /多张|几张|一套|一组|表情包|合集|系列/.test(String(prompt || ''));
+  const drain = wantN > 1 || multiHint || Number(n) > 1 || String(process.env.WEB_DRAIN_ALWAYS || '') === '1';
+  const quietMs = Number(process.env.WEB_DRAIN_QUIET_MS || (wantN > 1 ? 75000 : 18000));
+  const maxMs = Number(process.env.WEB_DRAIN_MAX_MS || (wantN > 1 ? Math.min(300000, wantN * 120000) : 90000));
+  return { wantN, multiHint, drain, quietMs, maxMs };
+}
+
+function turnCompleted(j) {
+  if (!j || !j.current_node || !j.mapping) return false;
+  const node = j.mapping[j.current_node];
+  const m = node && node.message;
+  if (!m) return false;
+  const meta = m.metadata || {};
+  return m.end_turn === true || meta.is_complete === true;
+}
+
+/** 从对话 JSON 里按时间戳筛出图片 asset_pointer（sinceTs=0 表示不限） */
+function collectImageIds(j, sinceTs = 0) {
+  const out = [];
+  for (const node of Object.values((j && j.mapping) || {})) {
+    const msg = node && node.message;
+    if (!msg) continue;
+    const ct = Number(msg.create_time || 0);
+    if (sinceTs && ct && ct < sinceTs - 5) continue;
+    for (const part of (msg.content && msg.content.parts) || []) {
+      if (!part || part.content_type !== 'image_asset_pointer') continue;
+      const id = String(part.asset_pointer || '').replace(/^sediment:\/\//, '').split('#')[0];
+      if (id) out.push(id);
+    }
+  }
+  return [...new Set(out)];
+}
+
+const DIAG_ASSETS = String(process.env.WEB_DIAG_ASSETS ?? '1') === '1';
+
+/**
+ * 【2026-11-06】② 多图：把"本轮真正新增的成品图"全部捞出来（有序、去重）。
+ * 实测结构 = A：一张图一条 role=tool 消息，每条消息 1 个 image_asset_pointer part。
+ * 排除：参考图（refFileIds）、上一轮已有的图（preexisting）、sprite sheet（在 metadata.generation 里，
+ * 某些情况下也会作为 asset_pointer 出现，但永远不是成品）。
+ */
+function collectFreshAssets(j, { sinceTs = 0, preexisting = new Set(), refFileIds = new Set() } = {}) {
+  const raw = [];
+  const spriteIds = new Set();
+  for (const node of Object.values((j && j.mapping) || {})) {
+    const msg = node && node.message;
+    if (!msg) continue;
+    const ct = Number(msg.create_time || 0);
+    const role = String((msg.author && msg.author.role) || '');
+    if (role === 'user') continue;              // 用户消息里只有参考图
+    for (const part of ((msg.content && msg.content.parts) || [])) {
+      if (!part || typeof part !== 'object' || part.content_type !== 'image_asset_pointer') continue;
+      const id = stripId(part.asset_pointer);
+      if (!id) continue;
+      const gen = (part.metadata && part.metadata.generation) || {};
+      const spId = stripId(gen.spritesheet && gen.spritesheet.asset_pointer);
+      if (spId) spriteIds.add(spId);
+      raw.push({ id, ct, role, mime: String(part.mime_type || 'N/A'), gen, spId });
+    }
+  }
+  const seen = new Set();
+  return raw
+    .filter((a) => !spriteIds.has(a.id))
+    .filter((a) => !refFileIds.has(a.id) && !preexisting.has(a.id))
+    .filter((a) => !sinceTs || !a.ct || a.ct >= sinceTs - 5)
+    .filter((a) => (seen.has(a.id) ? false : (seen.add(a.id), true)))
+    .sort((x, y) => (x.ct || 0) - (y.ct || 0));
+}
+
+/**
+ * 【2026-11-06】② 多图诊断：把对话里所有 image_asset_pointer 打出来，看清上游一次多图的结构。
+ * 判定：A=多条消息各 1 part；B=一条消息多 part；混合=两者都有。
+ * 同时标注 fresh（本轮新增）/ sprite（带 generation 元数据）/ 尺寸字节，用来排除参考图与上一轮的图。
+ */
+function dumpConversationAssets(j, { label = '', sinceTs = 0, preexisting = new Set(), refFileIds = new Set() } = {}) {
+  if (!j || !j.mapping) { log(`  [diag·${label}] 没有 mapping`); return []; }
+  const msgs = [];
+  for (const node of Object.values(j.mapping)) {
+    const msg = node && node.message;
+    if (!msg) continue;
+    const ct = Number(msg.create_time || 0);
+    const role = String((msg.author && msg.author.role) || '?');
+    const parts = (msg.content && msg.content.parts) || [];
+    const imgs = [];
+    parts.forEach((part, i) => {
+      if (!part || typeof part !== 'object' || part.content_type !== 'image_asset_pointer') return;
+      const id = String(part.asset_pointer || '').replace(/^sediment:\/\//, '').split('#')[0];
+      const gen = (part.metadata && part.metadata.generation) || {};
+      imgs.push({
+        i, id,
+        mime: String(part.mime_type || '?'),
+        fresh: !preexisting.has(id) && !refFileIds.has(id) && (!sinceTs || !ct || ct >= sinceTs - 5),
+        sprite: !!(gen.spritesheet || (gen.animation && gen.animation.frame_count)),
+        w: part.width, h: part.height, size: part.size_bytes,
+      });
+    });
+    if (imgs.length) msgs.push({ role, ct, imgs, total: parts.length });
+  }
+  msgs.sort((a, b) => (a.ct || 0) - (b.ct || 0));
+  const all = msgs.flatMap((m) => m.imgs);
+  const multiPartMsgs = msgs.filter((m) => m.imgs.length > 1).length;
+  const shape = multiPartMsgs
+    ? (msgs.length > multiPartMsgs ? '混合（A+C）' : 'B（一条消息多 part）')
+    : (msgs.length > 1 ? 'A（多条消息各 1 part）' : '单个/无');
+  log(`  [diag·${label}] 带图消息 ${msgs.length} 条 / 图 part ${all.length} 个`
+    + `（本轮新增 ${all.filter((a) => a.fresh).length}）mime=[${[...new Set(all.map((a) => a.mime))].join(',')}] 结构=${shape}`);
+  if (DIAG_ASSETS) {
+    for (const m of msgs.slice(-8)) {
+      log(`    msg role=${m.role} ct=${m.ct ? new Date(m.ct * 1000).toISOString().slice(11, 19) : '?'} parts=${m.total} 图=${m.imgs.length}`);
+      for (const a of m.imgs) {
+        log(`      part#${a.i} ${a.mime.padEnd(11)} fresh=${a.fresh ? 'Y' : 'N'} sprite=${a.sprite ? 'Y' : 'N'}`
+          + ` ${a.w || '?'}x${a.h || '?'} ${a.size ? Math.round(a.size / 1024) + 'KB' : ''} id=${sid(a.id)}`);
+      }
+    }
+  }
+  return all;
+}
+
+// [2026-11-05] GIF 支持：对话 parts[0] 可能就是成品 GIF（mime_type=image/gif），
+// sprite sheet 只是 metadata 里的附带物。这里按 mime 精确挑，有 GIF 就返回 GIF。
+async function findGifAsset(token, convId, speed, sinceTs = 0, prefetched = null) {
+  if (!convId) return null;
+  let j = prefetched;
+  if (!j) { try { j = await fetchConversationJson(token, convId); } catch { return null; } }
+  const nodes = Object.values(j.mapping || {});
+  for (const node of nodes) {
+    const msg = node && node.message;
+    if (!msg) continue;
+    const ct = Number(msg.create_time || 0);
+    // [FIX] 只要有 create_time，就必须不早于本次请求，避免把上一轮的图当成本轮结果
+    if (sinceTs && ct && ct < sinceTs - 5) continue;
+    const parts = (msg.content && msg.content.parts) || [];
+    for (const part of parts) {
+      if (!part || part.content_type !== 'image_asset_pointer') continue;
+      if (String(part.mime_type || '') !== 'image/gif') continue;
+      const raw = String(part.asset_pointer || '');
+      const baseId = raw.replace(/^sediment:\/\//, '').split('#')[0];
+      const gen = (part.metadata && part.metadata.generation) || (node.message.metadata && node.message.metadata.generation) || {};
+      const sp = gen.spritesheet || {};
+      const spriteId = String(sp.asset_pointer || '').replace(/^sediment:\/\//, '').split('#')[0];
+      const anim = gen.animation || {};
+      const variants = gen.gif_speed_variants || {};
+      const extra = {
+        spriteId,
+        animation: (anim.rows && anim.columns && anim.frame_count)
+          ? { rows: anim.rows, columns: anim.columns, frame_count: anim.frame_count, frame_duration_ms: anim.frame_duration_ms || 160 }
+          : null,
+      };
+      if (speed && variants[String(speed)]) {
+        // 变体 = 同一文件的时序档位；拿 file 段去下载，时长按倍率缩放
+        const vid = fileIdFromPointer(variants[String(speed)]) || baseId;
+        const k = Number(speed);
+        if (extra.animation && k > 0) {
+          const base = Number(extra.animation.frame_duration_ms || 160);
+          extra.animation = { ...extra.animation, frame_duration_ms: Math.max(20, Math.round(base / k)) };
+        }
+        log(`  GIF 命中 speed=${speed} assets=${sid(vid)}/sprite=${sid(spriteId)}`);
+        return { id: vid, mime: 'image/gif', speed: String(speed), ...extra };
+      }
+      log(`  GIF 命中 默认速度 assets=${sid(baseId)}/sprite=${sid(spriteId)}`);
+      return { id: baseId, mime: 'image/gif', speed: '1', ...extra };
+    }
+  }
+  return null;
 }
 
 async function downloadAsset(token, assetId) {
@@ -415,7 +818,14 @@ async function downloadAsset(token, assetId) {
   const text = await r.text();
   if (!r.ok) throw new Error(`asset download HTTP ${r.status}: ${text.slice(0, 160)}`);
   let url = '';
-  try { url = JSON.parse(text).download_url || ''; } catch { url = ''; }
+  try {
+    const j = JSON.parse(text);
+    url = j.download_url || '';
+    // 【2026-11-06】gif_speed 变体 asset 可能不是真文件（200 但没 download_url）→ 这里要出声
+    if (!url) log(`  [diag] ${sid(assetId)} 下载响应无 download_url：${JSON.stringify(j).slice(0, 200)}`);
+  } catch {
+    log(`  [diag] ${sid(assetId)} 下载响应非 JSON：${String(text).slice(0, 120).replace(/\s+/g, ' ')}`);
+  }
   if (!url) throw new Error('没有 download_url');
   // ⚠️ estuary 不是外部 CDN，它就是 chatgpt.com 的后端接口（/backend-api/estuary/content?id=...），
   //    所以**必须带 Bearer token**。只带 cookie 会 403 {"detail":"File stream access denied."}
@@ -439,17 +849,50 @@ async function downloadAsset(token, assetId) {
  * 走网页管线生成一张图。
  * @returns {{b64:string, elapsed:number, model:string, reqId:string}}
  */
-export async function generateViaWeb({
+/**
+ * 【2026-11-06】入口包装：先把"这次用哪个号"定下来，再把它钉进异步上下文跑完整条管线。
+ * 之后所有 readCookie()/getAccessToken() 都读上下文，不会因为别的请求改了全局 pool.current 而串号。
+ */
+export async function generateViaWeb(opts = {}) {
+  // 【2026-11-06】新建对话 → 交给分流器：1 个给 a、2 个给 b、第 3 个排队等空号
+  if (!opts.conversationId) {
+    const account = await acquireAccountForNewConv();
+    try {
+      return await accountCtx.run({ cookieName: account }, () => generateViaWebInner(opts));
+    } finally {
+      releaseNewConvAccount(account);
+    }
+  }
+  // 续接对话：不加锁、不排队（两个标签页各自改图可以并行）
+  if (opts.cookieName && listPool().includes(opts.cookieName)) {
+    pool.current = opts.cookieName;
+  } else if (!pool.current) {
+    poolPick();
+  }
+  const account = pool.current || '_default';
+  return accountCtx.run({ cookieName: account }, () => generateViaWebInner(opts));
+}
+
+async function generateViaWebInner({
   prompt,
   refDataUrls = [],
   model: modelOverride = '',
   effort = '',
+  cookieName = '',
   // 【2026-10-27】对话续接：带上这两个值就落进同一个 ChatGPT 对话，
   // 不传就是新建（和以前完全一样，向后兼容）。
   conversationId = '',
   parentMessageId = '',
+  gifSpeed = '',
+  n = 1,
 }) {
   const t0 = Date.now();
+  // 续接同一对话时锁定原号（否则新号看不到旧对话，会 404）；新对话才轮询
+  if (cookieName && listPool().includes(cookieName)) {
+    pool.current = cookieName;
+  } else if (!pool.current) {
+    poolPick();
+  }
   // 冷却窗口内直接跳过：省掉每单十几秒的无谓等待，也不继续踩上游风控
   if (Date.now() < upstreamBlockUntil) {
     const left = Math.ceil((upstreamBlockUntil - Date.now()) / 60000);
@@ -476,15 +919,32 @@ export async function generateViaWeb({
 
   // 续接对话时，对话里本来就有的图（上一轮的成果）也不能当成这一轮的
   let preexisting = new Set();
+  let preexistingErr = '';
   if (conversationId) {
-    try { preexisting = new Set(await assetsInConversation(conversationId, token)); } catch { /* 拉不到就算了 */ }
+    for (let attempt = 0; attempt < 2 && !preexisting.size; attempt++) {
+      try {
+        preexisting = new Set(await assetsInConversation(conversationId, token));
+        preexistingErr = '';
+        break;
+      } catch (e) {
+        preexistingErr = String(e.message).slice(0, 100);
+        log(`  ⚠️ 预存图拉取失败（第 ${attempt + 1} 次）：${preexistingErr}`);
+      }
+    }
+    log(`  预存图 conv=${conversationId.slice(0, 8)} 已有 ${preexisting.size} 个 asset（本轮排除）`
+      + `${preexistingErr ? ` ⚠️ 末次失败=${preexistingErr}` : ''}`);
   }
+  /**
+   * 本轮真正新增的候选：排除参考图 + 排除上一轮已有的。
+   * 【2026-11-06】独立出来，日志和取图共用同一份判定，避免"日志说新增 0 个却返回了图"。
+   */
+  const freshIds = (list) => list.filter((id) => !refFileIds.has(id) && !preexisting.has(id));
   /** 从候选里挑出"这次真正生成的"那张：排除参考图、排除上一轮已有的，取最新 */
   const pickResult = (list) => {
-    const noRefs = list.filter((id) => !refFileIds.has(id));
-    const fresh = noRefs.filter((id) => !preexisting.has(id));
-    const pool = fresh.length ? fresh : noRefs;
-    return pool.length ? pool[pool.length - 1] : '';
+    const fresh = freshIds(list);
+    // [fix] 没有本轮新图时返回空，绝不回退成旧图/参考图
+    if (!fresh.length) return '';
+    return fresh[fresh.length - 1];
   };
 
   const sentinel = await chatRequirements(token);
@@ -498,8 +958,6 @@ export async function generateViaWeb({
     size_bytes: r.size,
   }));
   parts.push(prompt);
-
-  const conduit = await prepare(token, sentinel.hdrs, prompt, parts, model);
 
   const cookie = readCookie();
   const p = '/backend-api/f/conversation';
@@ -550,61 +1008,77 @@ export async function generateViaWeb({
     body.thinking_effort = String(effort);
   }
 
-  const ac = new AbortController();
-  let idle = setTimeout(() => ac.abort(new Error('idle')), IDLE_MS);
-  const wall = setTimeout(() => ac.abort(new Error('wall')), WALL_MS);
-  const keepAlive = () => { clearTimeout(idle); idle = setTimeout(() => ac.abort(new Error('idle')), IDLE_MS); };
-
+  // 【2026-11-06】只锁"新建对话"这一个动作，不锁普通请求。
+  //   · 真人可以有两条请求在飞（两个标签页各自改图）→ 续接对话并发是允许的
+  //   · 但真人**不可能在同一时刻点两次"新建对话"**（我们测试时正是这么干的：3 个新对话瞬间连开）
+  //   · 所以：conv=new 走"按号串行 + 最小间隔"，续接对话直接放行
+  //   · 凭据串号问题已由 AsyncLocalStorage 解决，不再依赖这把锁
+  const lockName = currentAccount();
+  const queuedAt = Date.now();
   let text = '';
   let bodyModel = model;
-  try {
-    let r;
-    // 【2026-11-04】422 = 上游判定请求体非法。实测原因之一是 model slug 这个账号不认
-    // （比如显式传 gpt-6-instant）。这种情况不该直接判死退回原生 ——
-    // 先用账号默认模型重试一次，能出图就走网页管线。
-    for (let attempt = 0; ; attempt++) {
-      body.model = bodyModel;
-      r = await fetch(BASE + p, {
-        method: 'POST',
-        headers: headers(cookie, token, {
-          ...sentinel.hdrs,
-          'content-type': 'application/json',
-          accept: 'text/event-stream',
-          'x-conduit-token': conduit,
-          'x-oai-turn-trace-id': crypto.randomUUID(),
-        }, p),
-        body: JSON.stringify(body),
-        signal: ac.signal,
-      });
-      if (r.ok) break;
-      const t422 = await r.text();
-      // 上游风控：这两种状态码都是同一件事（403 Unusual activity / 422 Invalid conversation body）。
-      // 记冷却窗口，别继续踩。
-      if ((r.status === 403 || r.status === 422) && /Unusual activity|Invalid conversation body/i.test(t422)) {
-        const why = /Unusual activity/i.test(t422) ? '上游风控 Unusual activity' : '上游 422 Invalid conversation body';
-        upstreamBlockUntil = Date.now() + COOLDOWN_MS;
-        upstreamBlockReason = why;
-        log(`  ⛔ ${why} → 网页管线冷却 ${Math.round(COOLDOWN_MS / 60000)} 分钟，期间直接走原生端点`);
-      }
-      if (r.status === 422 && attempt === 0 && bodyModel !== 'auto') {
-        const auto = await resolveModel(token).catch(() => '');
-        if (auto && auto !== bodyModel) {
-          log(`  conversation 422（${t422.slice(0, 60).replace(/\s+/g, ' ')}…）`
-            + ` → model=${bodyModel} 不被接受，改用账号默认 ${auto} 重试`);
-          bodyModel = auto;
-          continue;
+  const submitTurn = async () => {
+    const waitedMs = Date.now() - queuedAt;
+    if (waitedMs > 500) log(`  ⏳ 新建对话排队 ${(waitedMs / 1000).toFixed(1)}s（${lockName} 上有一条新对话还在建）`);
+    const conduit = await prepare(token, sentinel.hdrs, prompt, parts, model);
+    body.messages[0].create_time = Date.now() / 1000;   // 排队过的请求刷新时间戳，别带上排队时长
+    const ac = new AbortController();
+    let idle = setTimeout(() => ac.abort(new Error('idle')), IDLE_MS);
+    const wall = setTimeout(() => ac.abort(new Error('wall')), WALL_MS);
+    const keepAlive = () => { clearTimeout(idle); idle = setTimeout(() => ac.abort(new Error('idle')), IDLE_MS); };
+    try {
+      let r;
+      // 【2026-11-04】422 = 上游判定请求体非法。实测原因之一是 model slug 这个账号不认
+      // （比如显式传 gpt-6-instant）。这种情况不该直接判死退回原生 ——
+      // 先用账号默认模型重试一次，能出图就走网页管线。
+      for (let attempt = 0; ; attempt++) {
+        body.model = bodyModel;
+        r = await fetch(BASE + p, {
+          method: 'POST',
+          headers: headers(cookie, token, {
+            ...sentinel.hdrs,
+            'content-type': 'application/json',
+            accept: 'text/event-stream',
+            'x-conduit-token': conduit,
+            'x-oai-turn-trace-id': crypto.randomUUID(),
+          }, p),
+          body: JSON.stringify(body),
+          signal: ac.signal,
+        });
+        if (r.ok) break;
+        const t422 = await r.text();
+        // 上游风控：这两种状态码都是同一件事（403 Unusual activity / 422 Invalid conversation body）。
+        // 记冷却窗口，别继续踩。
+        if (r.status === 403 || r.status === 422) {
+          const kind = r.status === 403 ? '403-feng-kong' : '422-body-rejected';
+          log(`  [METRIC] conversation HTTP ${r.status} ${kind} | model=${bodyModel} | refs=${refs.length} | bodyLen=${JSON.stringify(body).length} | conv=${conversationId ? 'resume' : 'new'} | resp=${String(t422).slice(0, 140).replace(/\s+/g, ' ')}`);
         }
+        if ((r.status === 403 || r.status === 422) && /Unusual activity|Invalid conversation body/i.test(t422)) {
+          const why = /Unusual activity/i.test(t422) ? '上游风控 Unusual activity' : '上游 422 Invalid conversation body';
+          // [fix] 只冷却当前号（换下一个），不设全局冷却，不做换 model 重试
+          markCookieBlocked(COOKIE_BLOCK_MS, why);
+          log(`  ⛔ ${why} → 该号冷却 ${Math.round(COOKIE_BLOCK_MS / 60000)} 分钟，下次请求自动换号`);
+          // 【2026-11-06】把"这是风控"的标记带出去，让 server 层换号重试一次，
+          // 而不是立刻降级到原生端点（原生永远只出 1 张，等于多图/GIF 功能消失）。
+          throw Object.assign(new Error(`conversation HTTP ${r.status}: ${t422.slice(0, 200)}`), {
+            rateLimited: true, upstream: true, web: true, status: r.status,
+          });
+        }
+        throw new Error(`conversation HTTP ${r.status}: ${t422.slice(0, 240)}`);
       }
-      throw new Error(`conversation HTTP ${r.status}: ${t422.slice(0, 240)}`);
+      const dec = new TextDecoder();
+      for await (const chunk of r.body) {
+        keepAlive();
+        text += dec.decode(chunk, { stream: true });
+      }
+    } finally {
+      clearTimeout(idle); clearTimeout(wall);
     }
-    const dec = new TextDecoder();
-    for await (const chunk of r.body) {
-      keepAlive();
-      text += dec.decode(chunk, { stream: true });
-    }
-  } finally {
-    clearTimeout(idle); clearTimeout(wall);
-  }
+  };
+
+  // 【2026-11-06】新建对话的互斥/分流已在 acquireAccountForNewConv() 里完成；
+  // 续接对话本来就可以并行。这里统一提交。
+  await submitTurn();
 
   // SSE 里找资源指针（新账号给 sediment://，老的是 file-service://）
   const ids = [...new Set([
@@ -613,84 +1087,255 @@ export async function generateViaWeb({
   ])];
   const returnedConvId = (/"conversation_id"\s*:\s*"([A-Za-z0-9_-]+)"/.exec(text) || [])[1] || conversationId || '';
 
-  if (ids.length) {
-    const chosen = pickResult(ids);
-    if (chosen && chosen !== ids[0]) {
-      log(`  候选 ${ids.length} 个，排除参考图/上一轮后选中 ${chosen.slice(0, 12)}`);
+  log(`  SSE 候选 ${ids.length} 个（refs=${refFileIds.size} preexisting=${preexisting.size}`
+    + ` 新增=${freshIds(ids).length}） conv=${returnedConvId ? returnedConvId.slice(0, 8) : '无'}`);
+
+  // 【2026-11-06】② 多图诊断：SSE 结束后先把对话里的 asset 结构打清楚
+  // （每个 part 的 mime / 是否本轮新增 / 是否带 generation 元数据），确认上游一次多图是 A/B/C 哪种。
+  let convJson = null;
+  if (returnedConvId) {
+    try {
+      convJson = await fetchConversationJson(token, returnedConvId);
+      dumpConversationAssets(convJson, { label: 'SSE结束后', sinceTs: t0 / 1000, preexisting, refFileIds });
+    } catch (e) {
+      log(`  [diag] 拉对话失败（忽略）：${String(e.message).slice(0, 80)}`);
     }
   }
+
+  /** 对话里出现的 sprite sheet asset_pointer（SSE 里也会带，绝不能当成品返回） */
+  const spriteIdsInConv = () => {
+    const s = new Set();
+    for (const node of Object.values((convJson && convJson.mapping) || {})) {
+      const msg = node && node.message;
+      for (const p of ((msg && msg.content && msg.content.parts) || [])) {
+        const gen = (p && p.metadata && p.metadata.generation) || {};
+        const sp = stripId(gen.spritesheet && gen.spritesheet.asset_pointer);
+        if (sp) s.add(sp);
+      }
+    }
+    return s;
+  };
+  /** 当前能看到的"本轮新品"：优先对话 parts（权威），没有就先用 SSE 候选顶上 */
+  const currentFresh = () => {
+    const sprites = spriteIdsInConv();
+    const fromConv = collectFreshAssets(convJson, { sinceTs: t0 / 1000, preexisting, refFileIds })
+      .filter((a) => !sprites.has(a.id));
+    if (fromConv.length) return fromConv;
+    return freshIds(ids).filter((id) => !sprites.has(id))
+      .map((id) => ({ id, ct: 0, mime: '', gen: {}, spId: '' }));
+  };
+
+  // 【2026-11-06】多图/多 GIF：上游是一张一张往外给的（实测相邻两张间隔 13~15 秒），
+  // 以前拿到第一张就 break → 用户要 3 个 GIF 只回 1 个。现在改成"静默窗口"：
+  // 最后一次发现新图之后，再安静 DRAIN_QUIET_MS 才收工；总时长有上限。
+  // 【2026-11-06 修正】PNG 相邻 13~15s，GIF 相邻 40~78s（实测第二个 GIF 在 +78s 才出现），
+  // 固定 18s 静默会把慢的掐掉 → 改成"按用户要的数量决定等多久"。
+  const plan = drainPlan(prompt, n);
+  const wantN = plan.wantN;
+  const drain = plan.drain;
+  const DRAIN_QUIET_MS = plan.quietMs;
+  const DRAIN_MAX_MS = plan.maxMs;
 
   // 【2026-11-03】SSE 结束时"只有参考图/没有新图" —— 先别急着判失败。
   // thinking 档的对话会在后台继续画，图最后落在对话里（实测 SSE 4s 结束、41s 才出图）。
   // 这里按 convId 轮询对话把图补捞回来，避免"误判失败 → 回退原生 → 又画一张"。
-  if (!pickResult(ids) && returnedConvId) {
-    log(`SSE 结束时没有新图，开始从对话补捞（最多 ${Math.round(CONV_RECOVER_MS / 1000)}s）conv=${returnedConvId.slice(0, 8)}`);
-    const deadline = Date.now() + CONV_RECOVER_MS;
-    while (Date.now() < deadline) {
+  let list = currentFresh();
+  if (returnedConvId && (drain || !list.length)) {
+    log(`开始盯对话（${list.length ? `已有 ${list.length}/${wantN} 张` : `SSE 没给图，期待 ${wantN} 张`}；`
+      + `静默窗口 ${Math.round(DRAIN_QUIET_MS / 1000)}s，上限 ${Math.round((list.length ? DRAIN_MAX_MS : CONV_RECOVER_MS) / 1000)}s）`
+      + ` conv=${returnedConvId.slice(0, 8)}`);
+    const hardDeadline = Date.now() + (list.length ? DRAIN_MAX_MS : CONV_RECOVER_MS);
+    let lastNewAt = list.length ? Date.now() : 0;
+    let prevCount = list.length;
+    let round = 0;
+    while (Date.now() < hardDeadline) {
       await new Promise((r) => setTimeout(r, 4000));
+      round++;
       try {
-        ids.push(...(await assetsInConversation(returnedConvId, token)));
+        convJson = await fetchConversationJson(token, returnedConvId);
+        ids.push(...collectImageIds(convJson, t0 / 1000));
+        dumpConversationAssets(convJson, { label: `盯对话第${round}轮`, sinceTs: t0 / 1000, preexisting, refFileIds });
       } catch (e) {
-        log(`  补捞查询失败：${String(e.message).slice(0, 80)}`);
+        log(`  对话查询失败：${String(e.message).slice(0, 80)}`);
       }
-      if (pickResult(ids)) { log(`  ✅ 补捞到图（等了 ${((Date.now() - t0) / 1000).toFixed(1)}s）`); break; }
+      list = currentFresh();
+      if (list.length > prevCount) {
+        prevCount = list.length;
+        lastNewAt = Date.now();
+        log(`  ➕ 又有新图：本轮累计 ${list.length} 张（${list.map((a) => sid(a.id)).join(', ')}）`);
+      }
+      const ended = turnCompleted(convJson);
+      log(`  盯对话：end_turn=${ended ? 'Y' : 'N'} preexisting=${preexisting.size} 候选=${ids.length} 本轮共=${list.length}`
+        + `（第 ${round} 轮，等了 ${((Date.now() - t0) / 1000).toFixed(1)}s`
+        + `${list.length ? `，静默 ${((Date.now() - lastNewAt) / 1000).toFixed(1)}s` : ''}）`);
+      if (list.length && ended) {
+        log(`  ✅ 收工：上游 end_turn=true（本轮 ${list.length} 张${wantN > 1 ? `，你要的是 ${wantN} 张` : ''}）`
+          + ` 用时 ${((Date.now() - t0) / 1000).toFixed(1)}s`);
+        break;
+      }
+      if (list.length && Date.now() - lastNewAt >= DRAIN_QUIET_MS) {
+        log(`  ✅ 收工：共 ${list.length} 张（静默 ${Math.round(DRAIN_QUIET_MS / 1000)}s 没有新图）`
+          + ` 等了 ${((Date.now() - t0) / 1000).toFixed(1)}s`);
+        break;
+      }
     }
   }
 
-  const picked = pickResult(ids);
-  if (!picked) {
+  const noImageError = () => {
     // 没有图 → 把模型的话原样抛出（内容政策/其他）
     const said = [...text.matchAll(/"parts":\["((?:[^"\\]|\\.)*)"/g)]
       .map((m) => { try { return JSON.parse(`"${m[1]}"`); } catch { return ''; } })
       .filter((s) => s && s.trim()).join(' ').slice(0, 300);
-    throw Object.assign(new Error(said || '网页管线没有返回图片'), {
+    return Object.assign(new Error(said || '网页管线没有返回图片'), {
       upstream: true, refusal: /内容政策|content policy/i.test(said), definitive: true, web: true,
       conversationId: returnedConvId,
     });
-  }
+  };
+  if (!list.length) throw noImageError();
 
-  const { b64, bytes } = await downloadAsset(token, picked);
-  log(`✅ 网页管线出图 ${bytes ? Math.round(bytes / 1024) + 'KB' : ''} 用时 ${((Date.now() - t0) / 1000).toFixed(1)}s`
+  // 多图：一个 asset 一个 data 项。上限防爆（上游偶尔会吐一堆）。
+  const MAX_IMAGES = Math.max(1, Number(process.env.WEB_MAX_IMAGES || 8));
+  if (list.length > MAX_IMAGES) {
+    log(`  ⚠️ 本轮 ${list.length} 张，超过上限 ${MAX_IMAGES}，只返回前 ${MAX_IMAGES} 张`);
+    list = list.slice(0, MAX_IMAGES);
+  }
+  const assets = [];
+  for (const a of list) {
+    let id = a.id;
+    let mime = a.mime || '';
+    let spriteId = a.spId || '';
+    let animation = null;
+    const gen = a.gen || {};
+    const anim = gen.animation || {};
+    if (anim.rows && anim.columns && anim.frame_count) {
+      animation = {
+        rows: anim.rows, columns: anim.columns, frame_count: anim.frame_count,
+        frame_duration_ms: anim.frame_duration_ms || 160,
+      };
+    }
+    const variants = gen.gif_speed_variants || {};
+    if (gifSpeed) {
+      log(`  gif_speed=${gifSpeed} 变体=${Object.keys(variants).length ? Object.keys(variants).join('/') : '空'}`);
+    }
+    if (gifSpeed && variants[String(gifSpeed)]) {
+      // 变体只是同一个文件的时序档位：取里面的 file 段，别拿变体前缀去下载（会 file_not_found）
+      const vid = fileIdFromPointer(variants[String(gifSpeed)]);
+      if (vid) { id = vid; mime = 'image/gif'; }
+      const k = Number(gifSpeed);
+      if (animation && k > 0) {
+        const base = Number(animation.frame_duration_ms || 160);
+        const scaled = Math.max(20, Math.round(base / k));
+        animation = { ...animation, frame_duration_ms: scaled };
+        log(`  速度 ${gifSpeed}x → frame_duration_ms ${base} → ${scaled}（文件与 1x 相同）`);
+      } else {
+        log(`  ⚠️ speed=${gifSpeed} 但这一张没有 animation 元数据，速度只能靠前端播放器`);
+      }
+    }
+    // 从 SSE 顶上来的候选不带 mime/sprite → 用 findGifAsset 兜底识一次 GIF
+    if (!mime && returnedConvId) {
+      try {
+        const g = await findGifAsset(token, returnedConvId, gifSpeed, t0 / 1000, convJson);
+        if (g) { id = g.id; mime = g.mime; spriteId = g.spriteId || ''; animation = g.animation || animation; }
+      } catch (e) {
+        log(`  查 GIF 失败（忽略）：${String(e.message).slice(0, 60)}`);
+      }
+    }
+    if (!mime || mime === 'N/A') mime = 'image/png';
+    if (preexisting.has(id) || refFileIds.has(id)) {
+      log(`  ⚠️ 跳过 ${sid(id)}：命中 preexisting/参考图（判定逻辑异常，宁缺勿旧）`);
+      continue;
+    }
+    if (assets.some((x) => x.assetId === id)) continue;   // 同一 asset 只返回一次
+    let d;
+    try {
+      d = await downloadAsset(token, id);
+    } catch (e) {
+      // speed 变体不是可下载文件时退回原版（1x）：动图仍然出，只是速度不是用户要的那档
+      if (id !== a.id) {
+        log(`  ⚠️ 变体 ${sid(id)} 下载失败（${String(e.message).slice(0, 60)}）→ 退回原版 ${sid(a.id)}`);
+        id = a.id;
+        d = await downloadAsset(token, id);
+      } else {
+        throw e;
+      }
+    }
+    const tag = crypto.createHash('sha1').update(Buffer.from(d.b64, 'base64')).digest('hex').slice(0, 10);
+    // 【2026-11-06】不再下载 sprite sheet：前端直接播 GIF 自己的帧（ImageDecoder），
+    // 这张九宫格每张图白拉 2MB 且是"裁切"问题的源头，只保留 animation 元数据。
+    const spriteB64 = '';
+    if (spriteId) log(`  跳过 sprite 下载（${sid(spriteId)}，前端用 GIF 自己的帧播放）`);
+    if (assets.some((x) => x.sha1 === tag)) {
+      log(`  ⚠️ ${sid(id)} 与已下载的图字节完全相同（sha1=${tag}），跳过重复`);
+      continue;
+    }
+    log(`  ✔ ${assets.length + 1}/${list.length} ${mime} ${Math.round((d.bytes || 0) / 1024)}KB`
+      + ` asset=${sid(id)} sha1=${tag}`);
+    assets.push({ b64: d.b64, bytes: d.bytes || 0, mime, spriteB64, animation, assetId: id, sha1: tag });
+  }
+  if (!assets.length) throw noImageError();
+
+  const _usedCookie = currentAccount();
+  // 【2026-11-06】只清"自己的"那个号，别把并发请求的号清掉
+  if (pool.current === _usedCookie) pool.current = '';
+  const first = assets[0];
+  // 【2026-11-06】带上张数 + asset + sha1：两轮 sha1 相同 = 真的返回了同一张图
+  log(`✅ 网页管线出图 ${assets.length} 张 [${assets.map((x) => `${x.mime} ${Math.round(x.bytes / 1024)}KB`).join(' | ')}]`
+    + ` 用时 ${((Date.now() - t0) / 1000).toFixed(1)}s asset=${sid(first.assetId)} sha1=${first.sha1}`
     + `${returnedConvId ? ` conv=${returnedConvId.slice(0, 8)}` : ''}`);
-  return { b64, elapsed: (Date.now() - t0) / 1000, model, reqId: picked, conversationId: returnedConvId };
+  return {
+    b64: first.b64, mime: first.mime, spriteB64: first.spriteB64, animation: first.animation,
+    assets, sha1: first.sha1, reqId: first.assetId,
+    elapsed: (Date.now() - t0) / 1000, model, conversationId: returnedConvId, cookieName: _usedCookie,
+  };
 }
 
 /**
  * 从一个对话里把所有图片资源指针捞出来（新的在前）。
  * 用途：SSE 没带图时，对话里可能已经有图了。
  */
-async function assetsInConversation(conversationId, token) {
+async function assetsInConversation(conversationId, token, sinceTs = 0) {
   if (!conversationId) return [];
   const tk = token || await getAccessToken();
-  const cookie = readCookie();
-  const p = `/backend-api/conversation/${conversationId}`;
-  const r = await fetch(BASE + p, { headers: headers(cookie, tk, { accept: '*/*' }, p) });
-  if (!r.ok) return [];
-  const raw = await r.text();
-  return [...new Set([
-    ...[...raw.matchAll(/"asset_pointer"\s*:\s*"sediment:\/\/([A-Za-z0-9_-]+)"/g)].map((m) => m[1]),
-    ...[...raw.matchAll(/"asset_pointer"\s*:\s*"file-service:\/\/([A-Za-z0-9_-]+)"/g)].map((m) => m[1]),
-  ])];
+  const j = await fetchConversationJson(tk, conversationId);
+  return collectImageIds(j, sinceTs);
 }
 
 /**
  * 取一个对话当前的叶子节点 id —— 下一轮的 parent_message_id 用它。
  * 不要从 SSE 里猜 assistant 消息 id，那个不可靠；这里查一次对话最准。
  */
-export async function getConversationLeaf(conversationId, token) {
+export async function getConversationLeaf(conversationId, token, cookieName = '') {
   if (!conversationId) return '';
-  const tk = token || await getAccessToken();
-  const cookie = readCookie();
-  const p = `/backend-api/conversation/${conversationId}`;
-  const r = await fetch(BASE + p, { headers: headers(cookie, tk, { accept: '*/*' }, p) });
-  const text = await r.text();
-  if (!r.ok) throw new Error(`GET conversation ${r.status}: ${text.slice(0, 160)}`);
-  const j = JSON.parse(text);
-  return j.current_node || '';
+  // 【2026-11-06】必须钉在"画这张图的号"上：generateViaWeb 返回前已经把 pool.current 清空，
+  // 这里不钉号就会用另一个号的 token 去读对话 → 404 "你无权访问此对话"
+  // → 叶子节点拿不到 → 下一轮 parent 变成随机 uuid（对话被分叉/续接变得不可靠）。
+  // 【2026-11-06】改成走异步上下文钉号：不再临时改全局 pool.current（并发时会串别人的号）
+  const run = async () => {
+    const tk = token || await getAccessToken();
+    const j = await fetchConversationJson(tk, conversationId);
+    return (j && j.current_node) || '';
+  };
+  if (cookieName && listPool().includes(cookieName)) {
+    return accountCtx.run({ cookieName }, run);
+  }
+  return run();
 }
 
 export const WEB = {
   enabled: String(process.env.WEB_PIPELINE || '0') === '1',
   model: MODEL_OVERRIDE === 'auto' ? 'auto（动态）' : MODEL_OVERRIDE,
   cookieFile: COOKIE_FILE,
+};
+
+// 【2026-11-06】给"同号互斥"留一个可单测的出口（不参与业务，只在容器里 node -e 验证用）
+export const __test = {
+  acquireAccountForNewConv, releaseNewConvAccount, newConvBusy, breakerLeftS, requestedCount, drainPlan, turnCompleted,
+  resetBreaker: () => {
+    breakerUntil = 0; breakerReason = ''; convAttempts.length = 0;
+    newConvBusy.clear(); lastNewConvByAccount.clear();
+  },
+  // 并发隔离自测用：把号钉进上下文后读 cookie，看会不会被"全局被改"带跑
+  accountCtx, readCookie, getAccessToken, currentAccount,
+  setPoolCurrent: (n) => { pool.current = n; },
+  poolSnapshot: () => ({ current: pool.current, blocked: { ...pool.blocked } }),
 };

@@ -60,9 +60,9 @@ function persistConvMap() {
 }
 setInterval(persistConvMap, 10000).unref?.();
 
-function rememberConv(key, conversationId, parentMessageId) {
+function rememberConv(key, conversationId, parentMessageId, cookieName) {
   if (!key || !conversationId) return;
-  convMap.set(key, { conversationId, parentMessageId: parentMessageId || '', at: Date.now() });
+  convMap.set(key, { conversationId, parentMessageId: parentMessageId || '', cookieName: cookieName || '', at: Date.now() });
   convMapDirty = true;
 }
 function forgetConv(key) {
@@ -90,6 +90,17 @@ const CFG = {
 };
 
 const log = (...a) => console.log(new Date().toISOString().slice(11, 19), ...a);
+
+/**
+ * 【2026-11-06】测试标记：日志里必须能一眼分清"我的测试"和"真实用户流量"。
+ * 之前把真实用户的 codex-gpt-image-2 请求误判成 keepalive 定时任务，归因直接错。
+ * 测试请求带 x-mssk-test: 1 头或 style.mssk_test，日志里就会出现 [TEST]。
+ */
+function isTestReq(req, body) {
+  if (String(req.headers['x-mssk-test'] || '') === '1') return true;
+  const st = body && body.style;
+  return !!(st && typeof st === 'object' && st.mssk_test);
+}
 
 // ------------------------------------------------------------- 原生端点（实验性）
 /**
@@ -348,7 +359,8 @@ const refusalError = (n, text) => Object.assign(
 );
 
 async function generateViaResponses({ prompt, model, refDataUrls }) {
-  const attempts = Math.max(1, Number(process.env.RETRY_ATTEMPTS || 3));
+  // [fix] 被拒一次就停：默认不重试（原来默认 3 次，每次都在给账号加分）
+const attempts = Math.max(1, Number(process.env.RETRY_ATTEMPTS || 1));
   const delayMs = Number(process.env.RETRY_DELAY_MS || 20000);
   const key = refusalKey(prompt, (refDataUrls || []).join('\u0000'));
 
@@ -679,7 +691,7 @@ async function generateViaNative({ prompt, model, refDataUrls, size, quality, ba
             { upstream: true },
           );
         }
-        log(`   ⚡ 原生 ${path} 出图 ${(b64.length / 1024 / 1.37).toFixed(0)}KB ${Date.now() - t0}ms${first.size ? ' ' + first.size : ''}${b64FromStream ? ' [sse]' : ''}`);
+        log(`   ⚡ codex原生端点 ${path} 出图 ${(b64.length / 1024 / 1.37).toFixed(0)}KB ${Date.now() - t0}ms${first.size ? ' ' + first.size : ''}${b64FromStream ? ' [sse]' : ''}`);
         return { b64, elapsed: Date.now() - t0, native: true };
       }
       if (!text) text = refusalText;
@@ -848,6 +860,7 @@ const server = http.createServer(async (req, res) => {
   let webEffort = '';
   // 【2026-10-27】对话续接的钥匙（调用方生成，本进程据此找回上游 conversation_id）
   let webConvKey = '';
+  let gifSpeed = '';   // [2026-11-05] GIF 速度档位：0.25/0.5/0.75/1/1.25/1.5/1.75/2
 
   if (isEdit) {
     // ---- /v1/images/edits：multipart（Codex 走这条）或 JSON 都支持 ----
@@ -874,6 +887,7 @@ const server = http.createServer(async (req, res) => {
         else if (part.name === 'n') n = Number(part.body.toString('utf8')) || 1;
         else if (part.name === 'background') reqBackground = part.body.toString('utf8').trim();
         else if (part.name === 'web_conv_key') webConvKey = part.body.toString('utf8').trim();
+          else if (part.name === 'gif_speed') gifSpeed = part.body.toString('utf8').trim();
         // 【2026-11-04】multipart 分支以前只认 web_conv_key，web_mode/web_model/web_effort
         // 全被丢掉 → 参考图的请求永远是 web=chat/auto，用户在界面上选的模型对改图无效。
         else if (part.name === 'web_mode') webMode = part.body.toString('utf8').trim();
@@ -893,6 +907,7 @@ const server = http.createServer(async (req, res) => {
       if (j.web_model) webModel = String(j.web_model);
       if (j.web_effort) webEffort = String(j.web_effort);
       if (j.web_conv_key) webConvKey = String(j.web_conv_key);
+        if (j.gif_speed) gifSpeed = String(j.gif_speed);
       // 官方 Codex 的 JSON 契约是 images:[{image_url}]；也兼容单值 image / 裸 base64。
       const raw = Array.isArray(j.images) ? j.images : (j.image ? [j.image] : []);
       for (const entry of raw) {
@@ -909,7 +924,8 @@ const server = http.createServer(async (req, res) => {
     effPrompt = prompt || '参考这张图生成一张图';
     const totalKb = images.reduce((sum, i) => sum + Buffer.from(i.b64, 'base64').length / 1024, 0);
     log(`→ images/edits model=${model} images=${images.length} 共${totalKb.toFixed(0)}KB`
-      + ` web=${webMode}/${webModel || 'auto'} prompt=${(prompt || '(空)').slice(0, 50)}`);
+      + ` web=${webMode}/${webModel || 'auto'} prompt=${(prompt || '(空)').slice(0, 50)}`
+      + `${isTestReq(req, null) ? ' [TEST]' : ''}`);
   } else {
     // ---- /v1/images/generations ----
     let body;
@@ -930,6 +946,7 @@ const server = http.createServer(async (req, res) => {
     if (body.web_model) webModel = String(body.web_model);
     if (body.web_effort) webEffort = String(body.web_effort);
     if (body.web_conv_key) webConvKey = String(body.web_conv_key);
+    if (body.gif_speed) gifSpeed = String(body.gif_speed);   // [2026-11-05] GIF 速度
     // ⚠️ image-web 走 new-api 时，顶层自定义字段会被 new-api 的强类型结构体丢掉，
     //    所以这几个参数走 style（json.RawMessage，能透传）。两种写法都认。
     if (body.style && typeof body.style === 'object') {
@@ -938,9 +955,11 @@ const server = http.createServer(async (req, res) => {
       if (!webMode || webMode === 'chat') { if (st.mssk_mode) webMode = String(st.mssk_mode); }
       if (!webModel && st.mssk_model) webModel = String(st.mssk_model);
       if (!webEffort && st.mssk_effort) webEffort = String(st.mssk_effort);
+      if (!gifSpeed && st.mssk_gif_speed) gifSpeed = String(st.mssk_gif_speed);
     }
     log(`→ images/generations model=${model} n=${n} size=${body.size || '-'} quality=${body.quality || '-'}`
-      + `${webModel || webMode !== 'chat' ? ` web=${webMode}/${webModel || 'auto'}` : ''} prompt=${prompt.slice(0, 60)}`);
+      + `${webModel || webMode !== 'chat' ? ` web=${webMode}/${webModel || 'auto'}` : ''} prompt=${prompt.slice(0, 60)}`
+      + `${isTestReq(req, body) ? ' [TEST]' : ''}`);
   }
 
   // 单张出图：**按模型名选管线**（2026-10-16）
@@ -950,10 +969,15 @@ const server = http.createServer(async (req, res) => {
   if (WEB.enabled) setSurfaceMode(webMode);
   const isCodexModel = /^codex-/i.test(model);
   const nativeModel = model.replace(/^codex-/i, '') || 'gpt-image-2';
+  let degradedReason = '';          // 非空 = 这次是降级路径出的图（要上报）
   const generateOne = async () => {
     // ① 网页管线（只有非 codex-* 模型才走）
     if (WEB.enabled && !isCodexModel) {
       const saved = lookupConv(webConvKey);
+      // 【2026-11-06】上游风控（422/403）不再直接降级：原生端点永远只出 1 张 PNG，
+      // 一降级多图/GIF 功能就等于没了（实测 03:11:38 站内要 4 张 → 422 → 降级 → 只回 1 张）。
+      // 这里等一会儿换号再试一次；两次都失败才降级。
+      let rateRetried = 0;
       try {
         let w;
         try {
@@ -968,42 +992,80 @@ const server = http.createServer(async (req, res) => {
             effort: webEffort,
             conversationId: saved?.conversationId || '',
             parentMessageId: saved?.parentMessageId || '',
+            cookieName: saved?.cookieName || '',
+            gifSpeed,
+            n,
           });
         } catch (e) {
-          // 续接失败（对话被删 / 过期 / 结构变了）→ 丢掉记录，按新建对话重试一次。
-          // 不重试的话用户会看到一个本可以自动恢复的报错。
+          // 续接失败（对话被删 / 过期 / 结构变了 / 号被风控）→ 丢掉记录，按新建对话重试一次。
           if (!saved) throw e;
           log(`   ↩️ 续接失败（${String(e.message).slice(0, 100)}）→ 丢掉记录，改新建对话重试`);
           forgetConv(webConvKey);
-          w = await generateViaWeb({ prompt: effPrompt, refDataUrls, model: webModel, effort: webEffort });
+          w = await generateViaWeb({ prompt: effPrompt, refDataUrls, model: webModel, effort: webEffort, gifSpeed, n });
         }
         if (w && w.b64) {
           // 记下这一轮的叶子节点，下一轮 parent_message_id 用它
           if (webConvKey && w.conversationId) {
             try {
-              const leaf = await getConversationLeaf(w.conversationId);
-              rememberConv(webConvKey, w.conversationId, leaf);
+              // 【2026-11-06】带上本轮用的号：不钉号就会用另一个号的 token 读对话 → 404 无权访问
+              const leaf = await getConversationLeaf(w.conversationId, '', w.cookieName || '');
+              rememberConv(webConvKey, w.conversationId, leaf, w.cookieName);
             } catch (e) {
-              rememberConv(webConvKey, w.conversationId, '');
+              rememberConv(webConvKey, w.conversationId, '', w.cookieName);
               log(`   ⚠️ 取叶子节点失败（下轮会当新对话）：${String(e.message).slice(0, 80)}`);
             }
           }
           return w;
         }
       } catch (e) {
+        // 【2026-11-06】新建对话被限流：直接失败，绝不换端点偷偷画（否则闸门形同虚设）
+        if (e.convQuota) throw e;
+        // 【2026-11-06】我们自己的代码错误（ReferenceError/TypeError/SyntaxError）不是"上游不可用"。
+        // 之前这类异常被当成"网页管线不可用"→ 静默降级 codex 端点 → 用户拿到一张来历不明的静态 PNG
+        // （实测：n is not defined 时，上游 GIF 还在画，用户却收到 1774x887 PNG）。
+        const isOurBug = e instanceof ReferenceError || e instanceof TypeError || e instanceof SyntaxError;
+        if (isOurBug) {
+          log(`   💥 [BUG] 网页管线代码异常（${e.name}: ${e.message}）→ 不降级，直接报错`);
+          throw Object.assign(e, { webBug: true, definitive: false });
+        }
         // 【2026-11-04】措辞分清两件事：
         //   · 冷却中 = 已知的上游风控窗口，属于"计划内降级"，不是故障
         //   · 其他   = 真·失败
         // 用户侧一律无感（原生照常出图），所以日志要写清楚是降级还是故障。
+        // 【2026-11-06】风控（422/403）先换号重试一次，别急着降级 —— 原生只出 1 张。
+        if (e.rateLimited && rateRetried < 1) {
+          rateRetried++;
+          const retryDelay = Number(process.env.WEB_RATE_RETRY_DELAY_MS || 15000);
+          log(`   🔁 上游风控（${String(e.message).slice(0, 60)}）→ 等 ${Math.round(retryDelay / 1000)}s 换号重试一次（不降级）`);
+          await new Promise((r) => setTimeout(r, retryDelay));
+          try {
+            const w2 = await generateViaWeb({ prompt: effPrompt, refDataUrls, model: webModel, effort: webEffort, gifSpeed, n });
+            if (w2 && w2.b64) {
+              if (webConvKey && w2.conversationId) {
+                try {
+                  const leaf = await getConversationLeaf(w2.conversationId, '', w2.cookieName || '');
+                  rememberConv(webConvKey, w2.conversationId, leaf, w2.cookieName);
+                } catch {
+                  rememberConv(webConvKey, w2.conversationId, '', w2.cookieName);
+                }
+              }
+              log(`   ✅ 换号重试成功（网页管线保住了，${(w2.assets || [1]).length} 张）`);
+              return w2;
+            }
+          } catch (e2) {
+            log(`   ⚠️ 换号重试仍失败：${String(e2.message).slice(0, 100)}`);
+          }
+        }
         const msg = String(e.message).slice(0, 140);
-        if (e.cooldown) log(`   ⏸️ 降级（计划内）：${msg} → 用原生端点出图`);
-        else log(`   ⚠️ 降级：网页管线不可用（${msg}）→ 用原生端点出图，用户侧无感`);
+        degradedReason = msg;      // ← 上报给调用方（最终响应里带 degraded:true）
+        if (e.cooldown) log(`   ⏸️ 降级（计划内）：${msg} → 用 codex 原生端点出图`);
+        else log(`   ⚠️ 降级：网页管线失败（${msg}）→ 用 codex 原生端点出图（结果会标 degraded）`);
       }
     }
     // ② 原生端点（订阅 OAuth）
     if (NAT.enabled) {
       try {
-        return await generateViaNative({
+        const rNative = await generateViaNative({
           prompt: effPrompt,
           model: nativeModel,
           refDataUrls,
@@ -1011,6 +1073,7 @@ const server = http.createServer(async (req, res) => {
           quality: isEdit ? '' : reqQuality,
           background: reqBackground,
         });
+        return degradedReason ? { ...rNative, degraded: true, degradedReason } : rNative;
       } catch (e) {
         if (e.definitive && !NAT.refusalFallback) throw e;
         if (!e.definitive) {
@@ -1019,25 +1082,58 @@ const server = http.createServer(async (req, res) => {
       }
     }
     // ③ 老路
-    return generateViaResponses({ prompt: effPrompt, model: nativeModel, refDataUrls });
+    const rOld = await generateViaResponses({ prompt: effPrompt, model: nativeModel, refDataUrls });
+    return degradedReason ? { ...rOld, degraded: true, degradedReason } : rOld;
   };
 
   try {
     const data = [];
     for (let i = 0; i < n; i++) {
-      const { b64, elapsed } = await generateOne();
-      const buf = Buffer.from(b64, 'base64');
-      const dim = pngSize(buf);
-      data.push({
-        b64_json: b64,
-        revised_prompt: prompt,
-        ...(dim ? { size: `${dim.w}x${dim.h}` } : {}),
-      });
-      log(`   ✅ 第 ${i + 1}/${n} 张 ${dim ? `${dim.w}x${dim.h}` : '?'} ${(buf.length / 1024).toFixed(0)}KB ${elapsed}ms`);
+      const r = await generateOne();
+      // 【2026-11-06】② 多图返回：网页管线一次可能出多张（上游结构 = 一张一条 tool 消息），
+      // 每个 asset 都是一个独立的 data 项；老路径没有 assets 字段时退回单张。
+      const list = Array.isArray(r.assets) && r.assets.length
+        ? r.assets
+        : [{ b64: r.b64, mime: r.mime || 'image/png', spriteB64: r.spriteB64 || '', animation: r.animation || null }];
+      if (list.length > 1) log(`   🖼️ 第 ${i + 1}/${n} 次请求上游返回 ${list.length} 张，全部透传`);
+      for (const a of list) {
+        const buf = Buffer.from(a.b64, 'base64');
+        const dim = pngSize(buf);
+        data.push({
+          b64_json: a.b64,
+          revised_prompt: prompt,
+          mime_type: a.mime || 'image/png',
+          // [2026-11-05] 有动图时附带 sprite sheet + 帧参数，前端可用 canvas 播放并调速
+          ...(a.spriteB64 ? { sprite_sheet: a.spriteB64 } : {}),
+          ...(a.animation ? { animation: a.animation } : {}),
+          ...(dim ? { size: `${dim.w}x${dim.h}` } : {}),
+        });
+        log(`   ✅ 第 ${data.length} 张 ${dim ? `${dim.w}x${dim.h}` : '?'} ${(buf.length / 1024).toFixed(0)}KB`
+          + ` ${a.mime || 'image/png'} ${r.elapsed}ms`);
+      }
     }
-    return json(res, 200, { created: Math.floor(Date.now() / 1000), data });
+    return json(res, 200, {
+      created: Math.floor(Date.now() / 1000),
+      data,
+      ...(degradedReason ? { degraded: true, degraded_reason: degradedReason } : {}),
+    });
   } catch (e) {
     log(`   ❌ ${e.message}`);
+    // 【2026-11-06】我们自己的代码 bug：明确报错，不冒充"上游问题"
+    if (e.webBug) {
+      return json(res, 500, {
+        error: {
+          message: `网页管线代码异常：${e.name}: ${e.message}（这是本站 bug，不是上游问题；没有出图）`,
+          type: 'server_error', param: null, code: 'web_pipeline_bug',
+        },
+      });
+    }
+    // 【2026-11-06】新建对话限流 → 429（明确告诉调用方：别再开新对话，续接已有对话）
+    if (e.convQuota) {
+      return json(res, 429, {
+        error: { message: e.message, type: 'rate_limit_error', param: null, code: 'new_conversation_limited' },
+      });
+    }
     if (e.definitive) {
       // 上游明确判定（内容安全）—— 这是**确定的答案**，不是故障：
       // 立刻回 400 + 结构化信息（阶段/类别/请求 ID），让调用方秒级知道原因。

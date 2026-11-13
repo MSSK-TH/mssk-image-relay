@@ -410,6 +410,13 @@ async function listModels() {
   return modelsCache.list;
 }
 
+// [2026-11-05] 从 GIF 头读宽高（Logical Screen Descriptor，偏移 6，小端 2 字节）
+function gifSize(buf) {
+  if (!buf || buf.length < 10) return null;
+  if (buf[0] !== 0x47 || buf[1] !== 0x49 || buf[2] !== 0x46) return null;  // GIF
+  return { w: buf.readUInt16LE(6), h: buf.readUInt16LE(8) };
+}
+
 function pngSize(buf) {  if (buf.length > 24 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) {
     return { w: buf.readUInt32BE(16), h: buf.readUInt32BE(20) };
   }
@@ -489,7 +496,7 @@ async function streamGenerate({ conv, prompt, ratio, refSize, refs = [], model, 
   // 【2026-10-30】网页管线的三个上游参数。前端一直在发，但这里以前没有接收，
   // 导致界面上的「聊天/工作」「推理档」「模型版本」三个开关全是装饰品。
   webMode = '', webModel = '', webEffort = '',
-  res, user }) {
+  res, user, outerAc = null }) {
   // 比例（实测：请求参数控不了，只有写进提示词才有效）
   //   ''     = 让模型自己定
   //   'auto' = 画布宽高比自动适配参考图1（改图时最常用）
@@ -559,12 +566,21 @@ async function streamGenerate({ conv, prompt, ratio, refSize, refs = [], model, 
   };
   if (effort) body.reasoning = { effort };
 
-  const send = (obj) => { try { res.write(`data: ${JSON.stringify(obj)}\n\n`); } catch {} };
+  const send = (obj) => {
+    if (obj && obj.stage) {                     // 把阶段记到 job 上，刷新后能恢复进度
+      const j = jobs.get(`${user}/${conv.id}`);
+      if (j) j.stage = obj.stage;
+    }
+    try { res.write(`data: ${JSON.stringify(obj)}\n\n`); } catch { /* 没人看了 */ }
+  };
   send({ type: 'stage', stage: 'connecting', label: '正在提交请求' });
 
-  const ac = new AbortController();
-  let clientGone = false;      // 用户点了「停止」或关掉页面 → 客户端断开
-  const onClose = () => { clientGone = true; ac.abort(); };
+  const ac = outerAc || new AbortController();
+  let clientGone = false;      // 用户点了「停止」/关页面/刷新 → 只是"没人看直播了"
+  // 【2026-11-06】以前这里 clientGone 就直接 ac.abort()：刷新一下就把正在画的图杀掉，
+  // 违背"网页该有的行为"。现在断线只表示不再往这个 res 写，任务继续跑完并落库；
+  // 用户刷新回来能看到结果（前端靠 running 标记 + 轮询恢复）。
+  const onClose = () => { clientGone = true; };
   res.on('close', onClose);
   // 原生路更慢的图（4K/复杂构图）不该被 300s 掐掉；老路保持原值
   const wallMs = CFG.generatePath === 'native' ? CFG.nativeWallMs : CFG.requestTimeoutMs;
@@ -583,6 +599,12 @@ async function streamGenerate({ conv, prompt, ratio, refSize, refs = [], model, 
   let all = '';
   let lastStage = '';
   let resultB64 = null;
+  let resultMime = 'image/png';
+  let degradedNote = '';
+  let resultSprite = '';
+  let resultAnim = null;
+  // 【2026-11-06】多图：上游 data[] 里的全部图片（原生路才有）
+  let resultItems = [];
   let finalText = '';
   let failed = false;   // 硬错误（HTTP 非 200 / 流内 error）：错误事件已经发出去了，不再重试
   const attempts = Math.max(1, CFG.retryAttempts);
@@ -591,7 +613,6 @@ async function streamGenerate({ conv, prompt, ratio, refSize, refs = [], model, 
     // 每一轮都是**全新请求**：上一轮的残留必须清干净
     all = ''; lastStage = ''; resultB64 = null; finalText = '';
     if (attempt > 1) {
-      if (clientGone) { failed = true; break; }   // 用户在等待期间关页面/点了停止
       log(`↻ 重试 ${attempt}/${attempts}（上一次 HTTP 200 但流里没有图）`);
       send({ type: 'stage', stage: 'retrying', label: `上游这次没给图，正在重试 ${attempt}/${attempts}` });
       await sleep(CFG.retryDelayMs);
@@ -686,21 +707,43 @@ async function streamGenerate({ conv, prompt, ratio, refSize, refs = [], model, 
           packet.categories = cats;
           packet.request_id = rid;
         }
-        log(`⚠️ 原生路失败 [${packet.code}] 用时 ${((Date.now() - t0) / 1000).toFixed(1)}s：${(msg || txt).slice(0, 200)}`);
+        log(`⚠️ images接口失败 [${packet.code}] 用时 ${((Date.now() - t0) / 1000).toFixed(1)}s：${(msg || txt).slice(0, 200)}`);
         send(packet);
         failed = true;
         break;
       }
       let parsed = null;
       try { parsed = JSON.parse(txt); } catch { /* 非 JSON：下面按"没有图"处理 */ }
-      resultB64 = String(parsed?.data?.[0]?.b64_json || '') || null;
+      // 【2026-11-06】上游降级出图（codex 端点/老路）会带 degraded:true —— 必须让人看得见，
+      // 否则用户以为拿到的是网页管线的 GIF，其实是静态 PNG。
+      if (parsed && parsed.degraded) {
+        degradedNote = String(parsed.degraded_reason || '网页管线失败，走了备用通道');
+        log(`⚠️ 本次图片来自备用通道（${degradedNote}）—— 不是网页管线出的图`);
+      }
+      // 【2026-11-06】多图：上游一次可能返回多张（data[] 每项一张），全部收下
+      if (Array.isArray(parsed?.data)) {
+        const items = parsed.data.filter((x) => x && x.b64_json);
+        if (items.length > 1) log(`上游本次返回 ${items.length} 张（多图）`);
+        if (items.length) {
+          resultItems = items.map((x) => ({
+            b64_json: String(x.b64_json),
+            mime_type: x.mime_type ? String(x.mime_type) : '',
+            sprite_sheet: x.sprite_sheet ? String(x.sprite_sheet) : '',
+            animation: x.animation || null,
+          }));
+          resultB64 = resultItems[0].b64_json;
+          resultMime = resultItems[0].mime_type || resultMime;
+          resultSprite = resultItems[0].sprite_sheet || '';
+          resultAnim = resultItems[0].animation || null;
+        }
+      }
       if (resultB64) {
-        log(`✅ 原生路出图 ${(resultB64.length / 1024 / 1.37).toFixed(0)}KB 用时 ${((Date.now() - t0) / 1000).toFixed(1)}s`);
+        log(`✅ images接口(/v1/images/*) 出图 ${resultItems.length || 1} 张 ${(resultB64.length / 1024 / 1.37).toFixed(0)}KB 用时 ${((Date.now() - t0) / 1000).toFixed(1)}s`);
         break;
       }
       // 200 但没有图：按老路同样的策略重试（上游有成簇的瞬时失败）
       finalText = txt.slice(0, 400);
-      if (attempt < attempts) { log(`⚠️ 原生路第 ${attempt} 次没有图片，准备重试`); continue; }
+      if (attempt < attempts) { log(`⚠️ images接口第 ${attempt} 次没有图片，准备重试`); continue; }
       break;
     }
     const r = await fetch(RESPONSES_URL, {
@@ -767,6 +810,8 @@ async function streamGenerate({ conv, prompt, ratio, refSize, refs = [], model, 
     // 区分三种中止：用户主动停 / 超时 / 真失败 —— 日志里要能一眼看出来
     log(clientGone ? '用户中止（客户端断开，已同时断掉上游）' : aborted ? '请求超时中止' : '请求失败', e.name, e.message);
     if (!clientGone) send({ type: 'error', message: aborted ? '已取消或超时' : `请求失败：${e.message}` });
+    // 只有"没人看直播"才提示继续收尾；用户点停止时不该说这句（那条已经撤回了）
+    if (clientGone && !aborted) log('客户端已断开，但任务照常收尾（结果会落库）');
     conv.messages.pop();
     await writeConversation(user, conv);
     return;
@@ -806,31 +851,77 @@ async function streamGenerate({ conv, prompt, ratio, refSize, refs = [], model, 
     return;
   }
 
-  const bytes = Buffer.from(resultB64, 'base64');
   const dir = imgDir(user, conv.id);
   await fsp.mkdir(dir, { recursive: true });
   const stamp = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14);
-  const file = `${stamp}-${crypto.randomBytes(2).toString('hex')}.png`;
-  const pngPath = path.join(dir, file);
-  await fsp.writeFile(pngPath, bytes);
-  const size = pngSize(bytes);
 
-  // 同时生成显示用的 WebP（原图 PNG 保留，下载时才用）
-  let webpBytes = 0;
-  if (CFG.webpEnabled && sharp) {
-    try {
-      const w = await makeWebp(pngPath);
-      if (w) webpBytes = w.length;
-    } catch (e) {
-      log('WebP 生成失败（继续用 PNG）', file, e.message);
+  // 【2026-11-06】② 多图：data[] 里有几张就存几张、一起返回给前端。
+  // 每张各自带 mime / sprite / animation（GIF 那张才有 sprite）。
+  const items = (Array.isArray(resultItems) && resultItems.length)
+    ? resultItems
+    : [{ b64_json: resultB64, mime_type: resultMime, sprite_sheet: resultSprite, animation: resultAnim }];
+  const savedImages = [];
+  for (let idx = 0; idx < items.length; idx++) {
+    const it = items[idx];
+    const b64 = String(it.b64_json || '');
+    if (!b64) continue;
+    const bytes = Buffer.from(b64, 'base64');
+    const mime = (it.mime_type || resultMime || 'image/png');
+    const ext = mime === 'image/gif' ? 'gif' : 'png';
+    const suffix = items.length > 1 ? `-${idx + 1}` : '';
+    const file = `${stamp}${suffix}-${crypto.randomBytes(2).toString('hex')}.${ext}`;
+    const pngPath = path.join(dir, file);
+    await fsp.writeFile(pngPath, bytes);
+    const size = ext === 'gif' ? gifSize(bytes) : pngSize(bytes);
+
+    // [2026-11-05] 动图：额外保存 sprite sheet，供前端 canvas 播放与调速
+    let spriteUrl = '';
+    let spriteSize = null;
+    if (it.sprite_sheet) {
+      try {
+        const sbuf = Buffer.from(String(it.sprite_sheet), 'base64');
+        const sfile = `${stamp}${suffix}-${crypto.randomBytes(2).toString('hex')}-sprite.png`;
+        await fsp.writeFile(path.join(dir, sfile), sbuf);
+        spriteUrl = `/api/images/${conv.id}/${sfile}`;
+        spriteSize = pngSize(sbuf);
+        log(`sprite sheet 已保存 ${(sbuf.length / 1024).toFixed(0)}KB ${spriteSize ? spriteSize.w + 'x' + spriteSize.h : ''}`);
+      } catch (e) {
+        log('sprite sheet 保存失败（忽略）：' + e.message);
+      }
     }
+
+    // 同时生成显示用的 WebP（原图 PNG 保留，下载时才用）
+    let webpBytes = 0;
+    if (CFG.webpEnabled && sharp && ext !== 'gif') {
+      try {
+        const w = await makeWebp(pngPath);
+        if (w) webpBytes = w.length;
+      } catch (e) {
+        log('WebP 生成失败（继续用 PNG）', file, e.message);
+      }
+    }
+
+    savedImages.push({
+      file, url: `/api/images/${conv.id}/${file}`, w: size?.w, h: size?.h, bytes: bytes.length, webpBytes,
+      mime,
+      ...(it.animation ? { animation: it.animation } : {}),
+      ...(spriteUrl ? { spriteUrl, spriteW: spriteSize?.w, spriteH: spriteSize?.h } : {}),
+    });
+    log(`出图完成 [${savedImages.length}/${items.length}]`, file, (bytes.length / 1024).toFixed(0) + 'KB'
+      + (webpBytes ? ` → WebP ${(webpBytes / 1024).toFixed(0)}KB` : ''));
+  }
+  if (!savedImages.length) {
+    conv.messages.pop();
+    await writeConversation(user, conv);
+    send({ type: 'error', message: '上游返回了空图片' });
+    return;
   }
 
   const assistantMsg = {
     role: 'assistant',
     text: finalText || '',          // 上游常常不返回文字，那就不要硬塞一句"已生成图片"
     at: Date.now(),
-    images: [{ file, url: `/api/images/${conv.id}/${file}`, w: size?.w, h: size?.h, bytes: bytes.length, webpBytes }],
+    images: savedImages,
     meta: {
       ratio: ratioLabel, elapsed: (Date.now() - t0) / 1000,
       // 【2026-11-03】标签以前写的是 model || CFG.relayModel —— 而 model 是界面的显示名（"GPT-6"），
@@ -838,14 +929,13 @@ async function streamGenerate({ conv, prompt, ratio, refSize, refs = [], model, 
       // 现在优先显示真正传给上游的 slug + 推理档。
       model: webModel || model || CFG.relayModel,
       effort: webEffort || effort || '(默认)',
+      ...(degradedNote ? { degraded: true, degradedReason: degradedNote } : {}),
     },
   };
   conv.messages.push(assistantMsg);
   await writeConversation(user, conv);
 
-  log('出图完成', file, (bytes.length / 1024).toFixed(0) + 'KB'
-    + (webpBytes ? ` → WebP ${(webpBytes / 1024).toFixed(0)}KB` : ''),
-    ((Date.now() - t0) / 1000).toFixed(1) + 's');
+  log(`请求结束 共 ${savedImages.length} 张`, ((Date.now() - t0) / 1000).toFixed(1) + 's');
   send({ type: 'done', message: assistantMsg, elapsed: (Date.now() - t0) / 1000, title: conv.title });
 }
 
@@ -892,6 +982,9 @@ async function serveStatic(res, rel) {
 
 // ---------------------------------------------------------------- 路由
 const inFlight = new Set();
+// 【2026-11-06】convKey(user/id) -> { ac, startedAt, prompt, stage }
+// 作用：① 用户点「停止」时能精确掐掉这一条；② 刷新后前端能知道"这个对话还在后台跑"。
+const jobs = new Map();
 const lastStart = new Map();   // user -> 上次发起生成的时间戳
 
 const server = http.createServer((req, res) => {
@@ -1026,7 +1119,14 @@ async function handleRequest(req, res) {
       return needAuth(async () => {
         const conv = await readConversation(session.user, id);
         if (!conv) return json(res, 404, { error: 'not found' });
-        if (req.method === 'GET') return json(res, 200, conv);
+        if (req.method === 'GET') {
+          const job = jobs.get(`${session.user}/${conv.id}`);
+          return json(res, 200, {
+            ...conv,
+            running: !!job,
+            ...(job ? { runningSince: job.startedAt, runningPrompt: job.prompt, runningStage: job.stage } : {}),
+          });
+        }
         if (req.method === 'PATCH') {
           const b = await readBody(req);
           if (b.title) conv.title = String(b.title).slice(0, 60);
@@ -1039,6 +1139,19 @@ async function handleRequest(req, res) {
           return json(res, 200, { ok: true });
         }
         json(res, 405, { error: 'method not allowed' });
+      })();
+    }
+
+    // ---- 停止当前对话的生成（显式中止；断开连接不再等于停止）----
+    const mStop = /^\/api\/conversations\/([A-Za-z0-9_-]+)\/stop$/.exec(p);
+    if (mStop && req.method === 'POST') {
+      return needAuth(async () => {
+        const key = session.user + '/' + mStop[1];
+        const job = jobs.get(key);
+        if (!job) return json(res, 200, { ok: true, running: false });
+        try { job.ac.abort(); } catch { /* 已经结束 */ }
+        log('用户点了停止，已中止这次生成', mStop[1]);
+        return json(res, 200, { ok: true, running: false });
       })();
     }
 
@@ -1087,6 +1200,10 @@ async function handleRequest(req, res) {
 
         lastStart.set(session.user, Date.now());
         inFlight.add(key);
+        // 【2026-11-06】job 的 AbortController 交给 streamGenerate 用：
+        // 只有「停止」按钮（/stop 接口）或超时才 abort；刷新/断线不再 abort。
+        const jobAc = new AbortController();
+        jobs.set(key, { ac: jobAc, startedAt: Date.now(), prompt, stage: 'connecting', convId: id, user: session.user });
         res.writeHead(200, {
           'Content-Type': 'text/event-stream; charset=utf-8',
           'Cache-Control': 'no-cache, no-transform',
@@ -1097,6 +1214,7 @@ async function handleRequest(req, res) {
         try {
           await streamGenerate({
             conv, prompt: effPrompt, refs, model, effort, res, user: session.user,
+            outerAc: jobAc,
             imageModel: CFG.imageModelChoices.includes(String(b.imageModel || '')) ? String(b.imageModel) : '',
             // 网页管线的三个上游参数（白名单校验，别把任意字符串丢给上游）
             webMode: ['chat', 'work'].includes(String(b.web_mode || '')) ? String(b.web_mode) : '',
@@ -1110,7 +1228,8 @@ async function handleRequest(req, res) {
           });
         } finally {
           inFlight.delete(key);
-          res.end();
+          jobs.delete(key);          // 【2026-11-06】任务收尾：清掉"正在跑"标记
+          try { res.end(); } catch { /* 客户端早走了 */ }
         }
       })();
     }

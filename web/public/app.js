@@ -22,7 +22,13 @@ const state = {
   conversations: [],
   conv: null,
   streaming: false,
-  abort: null,          // 生成中的 AbortController：点"停止"时用它中断
+  abort: null,          // 兼容旧字段（现在按对话存在 state.streams 里）
+  streams: new Map(),   // 【2026-11-06】convId -> { ac, prog, mine, prompt }：每个对话一条流
+  // 【2026-11-06】真实使用是"一边跑一边干别的"：草稿 / 参考图托盘 / 排队 都按对话隔离
+  drafts: new Map(),    // convId -> 输入框里没发出去的文字
+  refTrays: new Map(),  // convId -> 参考图数组
+  queues: new Map(),    // convId -> [{ prompt, refs, opts }]
+  unread: new Set(),    // convId -> 后台出完图、用户还没看的对话
   canStop: false,       // 按钮此刻是否是"停止"
   stoppedByUser: false, // 这次是不是用户主动停的
   ratio: '16:9',
@@ -336,25 +342,57 @@ function renderConvList() {
     });
     item.appendChild(del);
     item.addEventListener('click', () => openConversation(c.id, true));
+    if (state.streams.has(c.id)) {
+      const dot = el('span', null, '●');
+      dot.style.color = '#e8a33d';
+      dot.title = '这个对话正在生成中';
+      item.appendChild(dot);
+    } else if (state.unread.has(c.id)) {
+      const badge = el('span', null, '新');
+      badge.style.color = '#e8a33d';
+      badge.title = '后台已经出图，点开看看';
+      item.appendChild(badge);
+    }
     box.appendChild(item);
   }
 }
 
 async function newConversation() {
+  if (state.conv) saveConvDraft();          // 旧对话的草稿/托盘先存起来
   const conv = await api('/api/conversations', { method: 'POST' });
   state.conv = conv;
+  refreshConvUI();
   await loadConversations();
   const fresh = state.conversations.find((c) => c.id === conv.id);
   state.conv = await api(`/api/conversations/${conv.id}`);
+  state.refs = [];
+  loadConvDraft(conv.id);                   // 新对话：空草稿 + 空托盘
   renderConversation();
   renderConvList();
+  updateDocTitle();
   return fresh;
 }
 
 async function openConversation(id) {
+  if (state.conv && state.conv.id !== id) saveConvDraft();   // 先存当前对话的草稿/托盘
   state.conv = await api(`/api/conversations/${id}`);
   renderConversation();
+  loadConvDraft(id);        // 恢复这个对话自己的草稿和参考图托盘
+  state.unread.delete(id);
+  if (state.conv.running) {
+    // 【2026-11-06】把服务端的 startedAt / stage 传进去，否则秒数会从 0 重新算（用户看到"进度被重置"）
+    attachRemoteJob(id, state.conv.runningSince, state.conv.runningStage);
+  }
+  refreshConvUI();          // 切对话立刻把按钮/提示/进度卡刷成这个对话的真实状态
+  syncSendButton();
   renderConvList();
+  updateDocTitle();
+  // 这个对话有排队任务、现在空闲 → 自动接着跑
+  if (!state.streams.has(id) && (state.queues.get(id) || []).length) {
+    const next = state.queues.get(id).shift();
+    toast('排队中的任务自动开始');
+    generate(next);
+  }
   $('#sidebar')?.classList.remove('open');
 }
 
@@ -516,16 +554,167 @@ function exportControl(im) {
   return sel;
 }
 
+// [2026-11-06] 动图：**直接播放 GIF 本身**（官方网页/官方客户端就是这么显示的）。
+//   · 默认：<img src="原版 GIF">，所见即 GIF 文件，不存在切格/裁切/拉伸
+//   · 调速：不用 sprite，改用浏览器解码 GIF 自己的帧（ImageDecoder），按倍数播。
+//     画的是 GIF 的原始帧，所以也不可能裁切。浏览器不支持时只留 1x（退化为纯播放）。
+function makeSpriteView(im) {
+  const box = el('div', 'sprite-box');
+  const frameBox = el('div', 'sprite-frame');
+
+  const gifImg = el('img', 'gen');
+  gifImg.src = im.url;
+  gifImg.alt = '动图';
+  frameBox.appendChild(gifImg);
+
+  const baseMs = Math.max(20, Number((im.animation && im.animation.frame_duration_ms) || 120));
+  const SPEEDS = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2];
+
+  let canvas = null, ctx = null, frames = null;   // frames: ImageBitmap[]，来自 GIF 自身
+  let timer = null, idx = 0, speed = 1, playing = true, decoding = false, decodeFailed = false;
+
+  const stopTimer = () => { if (timer) { clearInterval(timer); timer = null; } };
+
+  const drawFrame = () => {
+    if (!ctx || !frames || !frames.length) return;
+    const bmp = frames[idx % frames.length];
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    // GIF 帧可能带透明区：先铺白，避免暗色卡片上出现黑边
+    ctx.fillStyle = '#fff';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    // 帧尺寸与画布一致（都来自同一个 GIF），直接 1:1 画，不缩放 → 不裁切
+    ctx.drawImage(bmp, 0, 0, canvas.width, canvas.height);
+    idx = (idx + 1) % frames.length;
+  };
+  const play = () => {
+    stopTimer();
+    if (!playing || !frames || !frames.length) return;
+    timer = setInterval(drawFrame, Math.max(20, Math.round(baseMs / speed)));
+  };
+
+  /** 用 ImageDecoder 把 GIF 自己的帧解出来（不支持就返回 false，速度条退化为只有 1x） */
+  const ensureFrames = async () => {
+    if (frames) return true;
+    if (decodeFailed || decoding) return false;
+    if (typeof window.ImageDecoder !== 'function') { decodeFailed = true; return false; }
+    decoding = true;
+    try {
+      const resp = await fetch(im.url);
+      const data = await resp.arrayBuffer();
+      const dec = new window.ImageDecoder({ data, type: 'image/gif' });
+      if (dec.tracks && dec.tracks.ready) await dec.tracks.ready;   // ← 关键：不等就是空 track
+      const track = dec.tracks && dec.tracks.selectedTrack;
+      const n = track ? Number(track.frameCount) || 0 : 0;
+      const out = [];
+      for (let i = 0; i < n; i++) {
+        const { image } = await dec.decode({ frameIndex: i });
+        out.push(image);
+      }
+      frames = out.length ? out : null;
+      if (!frames) note('这个 GIF 解不出帧，已按原速播放');
+      return !!frames;
+    } catch (e) {
+      decodeFailed = true;
+      return false;
+    } finally {
+      decoding = false;
+    }
+  };
+
+  const showGif = () => {
+    stopTimer();
+    playing = false;
+    idx = 0;
+    if (frameBox.firstChild !== gifImg) frameBox.replaceChildren(gifImg);
+  };
+
+  const note = (txt) => {
+    let n = box.querySelector('.sprite-note');
+    if (!n) { n = el('div', 'sprite-note'); box.appendChild(n); }
+    n.textContent = txt;
+  };
+
+  const showCanvas = async (v) => {
+    const ok = await ensureFrames();
+    if (!ok) {                       // 解不了帧就老实播原版 GIF，并把按钮撤掉，不留"点了没反应"
+      showGif();
+      bar.style.display = 'none';
+      note('当前浏览器不支持帧解码调速，已按原速播放 GIF');
+      return;
+    }
+    note('');
+    if (!canvas) {
+      canvas = el('canvas', 'gen sprite-canvas');
+      canvas.width = Math.max(1, Math.round(im.w || 1));
+      canvas.height = Math.max(1, Math.round(im.h || 1));
+      canvas.style.width = 'auto';
+      canvas.style.height = 'auto';
+      canvas.style.maxWidth = '100%';
+      canvas.style.maxHeight = 'min(64vh, 620px)';
+      ctx = canvas.getContext('2d');
+    }
+    speed = v;
+    playing = true;
+    idx = 0;
+    if (frameBox.firstChild !== canvas) frameBox.replaceChildren(canvas);
+    drawFrame();
+    play();
+  };
+
+  const bar = el('div', 'speed-bar');
+  SPEEDS.forEach((v) => {
+    const b = el('button', 'speed-btn' + (v === 1 ? ' on' : ''), v + 'x');
+    b.type = 'button';
+    b.title = v === 1 ? '原速（播放原版 GIF）' : `播放速度 ${v}x`;
+    b.addEventListener('click', async () => {
+      for (const x of bar.querySelectorAll('.speed-btn')) x.classList.remove('on');
+      b.classList.add('on');
+      if (v === 1) showGif(); else await showCanvas(v);
+    });
+    bar.appendChild(b);
+  });
+
+  const ctrl = el('div', 'anim-bar');
+  const tog = el('button', 'speed-btn', '暂停');
+  tog.type = 'button';
+  tog.addEventListener('click', async () => {
+    if (frameBox.firstChild === gifImg) {
+      await showCanvas(speed);      // GIF 没有原生暂停 API：切到逐帧后定格
+      playing = false;
+      stopTimer();
+      tog.textContent = '播放';
+      return;
+    }
+    playing = !playing;
+    tog.textContent = playing ? '暂停' : '播放';
+    if (playing) play(); else stopTimer();
+  });
+  ctrl.appendChild(bar);
+  ctrl.appendChild(tog);
+
+  box.appendChild(frameBox);
+  box.appendChild(ctrl);
+  return box;
+}
+
 function assistantCard(m) {
   const row = el('div', 'msg');
   const card = el('div', 'card');
   if (m.text) card.appendChild(el('div', 'caption', m.text));
   for (const im of m.images || []) {
     const wrap = el('div', 'img-wrap');
-    const img = el('img', 'gen');
-    img.src = im.url; img.alt = m.text || '生成结果'; img.loading = 'lazy';
-    img.addEventListener('click', () => openLightbox(im.url, `${im.w} × ${im.h} · ${(im.bytes / 1024 / 1024).toFixed(2)} MB —— 预览就是原文件，可切 1:1`));
-    wrap.appendChild(img);
+    // 【2026-11-06】动图判定只看 mime/animation：不再依赖 sprite（服务端已不下载九宫格）
+    const isAnim = im.mime === 'image/gif' || !!(im.animation && im.animation.frame_count);
+    if (isAnim) {
+      wrap.appendChild(makeSpriteView(im));
+      const cv = wrap.querySelector('canvas');
+      if (cv) cv.addEventListener('click', () => openLightbox(im.url, `${im.w} × ${im.h} · 动图 ${im.animation.frame_count} 帧 · ${(im.bytes / 1024 / 1024).toFixed(2)} MB`));
+    } else {
+      const img = el('img', 'gen');
+      img.src = im.url; img.alt = m.text || '生成结果'; img.loading = 'lazy';
+      img.addEventListener('click', () => openLightbox(im.url, `${im.w} × ${im.h} · ${(im.bytes / 1024 / 1024).toFixed(2)} MB`));
+      wrap.appendChild(img);
+    }
     // 每张输出图自己带一个「作为参考图」标签 —— 不用去输入区找按钮，也不用先下载再上传
     const tag = el('button', 'img-tag', '作为参考图');
     tag.dataset.src = im.url;
@@ -544,9 +733,16 @@ function assistantCard(m) {
     if (m.meta?.elapsed) meta.appendChild(el('span', null, `耗时 ${m.meta.elapsed.toFixed(1)}s`));
     if (m.meta?.model) meta.appendChild(el('span', null, m.meta.model));
     if (m.meta?.effort && m.meta.effort !== '(默认)') meta.appendChild(el('span', null, `推理 ${m.meta.effort}`));
+    // 【2026-11-06】降级提示：这张图不是网页管线出的（可能是静态 PNG / 只出一张）
+    if (m.meta?.degraded) {
+      const d = el('span', null, '备用通道');
+      d.style.color = '#e8a33d';
+      d.title = m.meta.degradedReason || '网页管线失败，走了备用通道';
+      meta.appendChild(d);
+    }
     meta.appendChild(el('span', 'spacer'));
     const dl = el('button', 'act', '下载');
-    dl.addEventListener('click', () => download(im.url, `MSSK-${Date.now()}.png`));
+    dl.addEventListener('click', () => download(im.url, `MSSK-${Date.now()}${im.mime === 'image/gif' ? '.gif' : '.png'}`));
     meta.appendChild(dl);
     meta.appendChild(exportControl(im));
     card.appendChild(meta);
@@ -595,7 +791,7 @@ async function download(url, name) {
 const scrollDown = () => { const s = $('#stream'); s.scrollTop = s.scrollHeight; };
 
 // ------------------------------------------------------------------ 进度卡片
-function progressCard() {
+function progressCard(startedAt) {
   const row = el('div', 'msg');
   const card = el('div', 'card progress');
   const top = el('div', 'progress-top');
@@ -640,7 +836,7 @@ function progressCard() {
     bars.forEach((b, i) => { b.className = 'step' + (i < idx ? ' done' : i === idx ? ' now' : ''); });
     labels.forEach((n, i) => n.className = i < idx ? 'on' : '');
   };
-  const t0 = Date.now();
+  const t0 = Number(startedAt) || Date.now();
   const timer = setInterval(() => { elapsed.textContent = ((Date.now() - t0) / 1000).toFixed(1) + 's'; }, 100);
   return {
     row, card, setStage,
@@ -661,42 +857,194 @@ function progressCard() {
   };
 }
 
+/** 把当前输入框文字和参考图托盘存进"这个对话"，切走/切回来各归各的 */
+function saveConvDraft() {
+  if (!state.conv) return;
+  const t = $('#prompt') ? $('#prompt').value : '';
+  state.drafts.set(state.conv.id, t);
+  state.refTrays.set(state.conv.id, state.refs.slice());
+}
+
+function loadConvDraft(convId) {
+  state.refs = (state.refTrays.get(convId) || []).slice();
+  const p = $('#prompt');
+  if (p) { p.value = state.drafts.get(convId) || ''; autoGrow(); }
+  renderRefs();
+}
+
+/**
+ * 【2026-11-06】把"当前对话的生成状态"一次性刷到界面：
+ *   按钮（生成/停止）、底部提示语、进度卡是否在屏幕上。
+ * 任何切对话/建对话/流开始/流结束都要调它，否则会出现"切到 B 了按钮还显示停止"。
+ */
+function refreshConvUI() {
+  const btn = $('#btnSend');
+  const rec = state.conv ? state.streams.get(state.conv.id) : null;
+  if (btn) {
+    btn.disabled = false;
+    btn.textContent = rec ? '停止' : '生成';
+    btn.classList.toggle('btn-stop', !!rec);
+  }
+  state.canStop = !!rec;
+
+  const hint = $('#hint');
+  if (hint) {
+    if (rec) {
+      const s0 = Math.round((Date.now() - rec.startedAt) / 1000);
+      hint.textContent = `这个对话正在生成（已 ${s0}s）；可以切到别的对话，它会在后台继续。`;
+    } else if (/正在生成|正在停止|这个对话正在生成/.test(hint.textContent || '')) {
+      hint.textContent = '';
+    }
+  }
+
+  // 当前对话在生成、但屏幕上没有进度卡（比如刚切回来）→ 补一张，并接着原来的秒数
+  if (rec) {
+    const attached = rec.prog && rec.prog.row && rec.prog.row.isConnected;
+    if (!attached) {
+      const prog = progressCard(rec.startedAt);
+      if (rec.stage) prog.setStage(rec.stage, rec.label || '');
+      rec.prog = prog;
+      const stream = $('#stream');
+      if (stream) { stream.appendChild(prog.row); scrollDown(); }
+    }
+  }
+}
+
+/**
+ * 【2026-11-06】刷新页面后，服务端可能还在画（断线不再中止任务）。
+ * 这里把它当成一条"远程流"登记进 state.streams，界面上照样有进度卡/停止按钮，
+ * 并每 3 秒查一次会话，画完了自动把图接上。
+ */
+const remoteTimers = new Map();
+
+function attachRemoteJob(convId, since, stage) {
+  if (state.streams.has(convId) && !state.streams.get(convId).detached) return;   // 本地正在跑，别覆盖
+  const rec = {
+    convId, detached: true, ac: null, mine: null,
+    startedAt: Number(since) || Date.now(), stage: stage || '', label: '',
+    prog: progressCard(Number(since) || Date.now()),
+  };
+  if (stage) rec.prog.setStage(stage, '');
+  state.streams.set(convId, rec);
+  refreshConvUI();
+
+  if (remoteTimers.has(convId)) return;
+  const timer = setInterval(async () => {
+    let c = null;
+    try { c = await api(`/api/conversations/${convId}`); } catch { return; }
+    if (c.running) {
+      const r = state.streams.get(convId);
+      if (r && c.runningStage && r.stage !== c.runningStage) {
+        r.stage = c.runningStage;
+        r.prog.setStage(c.runningStage, '');
+      }
+      return;
+    }
+    // 跑完了：收尾
+    clearInterval(timer); remoteTimers.delete(convId);
+    const rec2 = state.streams.get(convId);
+    state.streams.delete(convId);
+    try { rec2.prog.row.remove(); } catch { /* 已移除 */ }
+    if (state.conv && state.conv.id === convId) {
+      state.conv = c;
+      renderConversation();
+      toast('后台任务完成，图已经出来了');
+    } else if ((c.messages || []).length) {
+      state.unread.add(convId);
+      toast(`「${c.title || '对话'}」的图出来了，点左侧查看`);
+    }
+    await loadConversations();
+    renderConvList();
+    refreshConvUI();
+    updateDocTitle();
+  }, 3000);
+  remoteTimers.set(convId, timer);
+}
+
+/** 浏览器标签标题：后台还有几个任务在跑、几个对话有新图没看 */
+function updateDocTitle() {
+  const base = 'MSSK 生图';
+  const running = state.streams.size;
+  const unread = state.unread.size;
+  const parts = [];
+  if (running) parts.push(`${running} 个任务进行中`);
+  if (unread) parts.push(`${unread} 个新结果`);
+  document.title = parts.length ? `(${parts.join(' · ')}) ${base}` : base;
+}
+
+/** 按钮状态跟着"当前对话有没有在生成"走（不是全局一个布尔） */
+function syncSendButton() {
+  const btn = $('#btnSend');
+  if (!btn) return;
+  const rec = state.conv && state.streams.get(state.conv.id);
+  btn.disabled = false;
+  btn.textContent = rec ? '停止' : '生成';
+  btn.classList.toggle('btn-stop', !!rec);
+  state.canStop = !!rec;
+}
+
 // ------------------------------------------------------------------ 生成
 
-async function generate() {
-  if (state.streaming) return;
-  const prompt = $('#prompt').value.trim();
-  if (!prompt && !state.refs.length) { toast('写点描述，或者加一张参考图', true); return; }
+async function generate(job) {
+  const fromQueue = !!job;
+  const prompt = (job ? job.prompt : ($('#prompt').value || '')).trim();
+  if (!fromQueue && !prompt && !state.refs.length) { toast('写点描述，或者加一张参考图', true); return; }
   if (!state.conv) await newConversation();
+  const convId = state.conv.id;                 // 【2026-11-06】这次生成属于哪个对话，钉死
+  const refs = job ? (job.refs || []) : state.refs.slice();
 
-  state.streaming = true;
+  // 【2026-11-06】刷新后极端时序：服务端还在画，但前端还没 attach 上 → 先接上，绝不再发一个请求
+  if (!state.streams.has(convId) && state.conv && state.conv.running) {
+    attachRemoteJob(convId, state.conv.runningSince, state.conv.runningStage);
+    toast('这个对话已经在上游画着了，已恢复进度，没有重复提交');
+    return;
+  }
+
+  // 同一个对话已经在画：不拒绝，改成排队（真人就是"先排上，我切去干别的"）
+  if (state.streams.has(convId)) {
+    const q = state.queues.get(convId) || [];
+    q.push({ prompt, refs });
+    state.queues.set(convId, q);
+    if (!fromQueue) { $('#prompt').value = ''; autoGrow(); state.drafts.set(convId, ''); }
+    toast(`已排队（这个对话前面还有 ${q.length} 个），画完自动开始`);
+    return;
+  }
+
   state.stoppedByUser = false;
   const ac = new AbortController();
-  state.abort = ac;
-  state.canStop = true;
+  if (!fromQueue) state.drafts.set(convId, '');
   // 生成期间按钮变成"停止"（原来这里是禁用按钮，导致卡住时完全没法中止）
   $('#btnSend').disabled = false;
   $('#btnSend').textContent = '停止';
   $('#btnSend').classList.add('btn-stop');
-  $('#hint').textContent = state.refs.length
-    ? `带着 ${state.refs.length} 张参考图生成中，约 45～80 秒（参考图越多越慢）；随时可以点「停止」。`
-    : '正在生成，约 40～65 秒；随时可以点「停止」，也可以继续看别的对话（但别关掉这个页面）。';
+  $('#hint').textContent = refs.length
+    ? `带着 ${refs.length} 张参考图生成中，约 45～80 秒；可以切到别的对话继续干活，这个在后台跑。`
+    : '正在生成，约 40～65 秒；可以切到别的对话继续干活，这个在后台跑。';
 
   // 乐观渲染：先把自己这句话（和参考图）放上去
   const empty = $('#stream .empty'); if (empty) empty.remove();
   const mine = userBubble({
     text: prompt || '（按参考图生成）',
     ratio: ratioLabelOf(state.ratio) + (state.transparent ? ' ｜ 透明底' : ''),
-    refs: state.refs.map((r) => ({ dataUrl: r.dataUrl })),
+    refs: refs.map((r) => ({ dataUrl: r.dataUrl })),
   });
   $('#stream').appendChild(mine);
   const prog = progressCard();
-  $('#stream').appendChild(prog.row);
-  scrollDown();
+  // 只有当前正在看这个对话时才插进度卡；否则只记录（切回去能看到）
+  if (state.conv && state.conv.id === convId) { $('#stream').appendChild(prog.row); scrollDown(); }
+  const rec = { convId, ac, prog, mine, prompt, startedAt: Date.now(), stage: '', label: '' };
+  state.streams.set(convId, rec);
+  refreshConvUI();
+  // 每秒刷新一次"已用秒数"和按钮状态（切到别的对话时，提示语也不会停在旧内容）
+  const ticker = setInterval(() => {
+    if (!state.streams.has(convId)) { clearInterval(ticker); return; }
+    refreshConvUI();
+  }, 1000);
+  rec.ticker = ticker;
 
   try {
-    const firstDim = state.refs.find((r) => r.w && r.h);
-    const r = await fetch(`/api/conversations/${state.conv.id}/generate`, {
+    const firstDim = refs.find((r) => r.w && r.h);
+    const r = await fetch(`/api/conversations/${convId}/generate`, {
       method: 'POST',
       credentials: 'same-origin',
       headers: { 'Content-Type': 'application/json' },
@@ -710,7 +1058,7 @@ async function generate() {
         // 网页管线：把（模型版本 + 推理档）换成上游真正认的 slug + thinking_effort
         web_model: (state.presetMap[state.model] || {})[state.effort]?.slug || '',
         web_effort: (state.presetMap[state.model] || {})[state.effort]?.effort || '',
-        refs: state.refs.map((r) => r.dataUrl),
+        refs: refs.map((r) => r.dataUrl),
       }),
       signal: ac.signal,
     });
@@ -721,17 +1069,17 @@ async function generate() {
       if (r.status === 429) {
         // 并发/间隔限制：这是"没排上"，不是出错。给一张明确的卡片，
         // 而不是一闪而过的 toast（以前用户只会觉得"点了没反应"）。
-        showErrorCard(prog, {
+        showErrorCard(rec.prog, {
           message: '暂时没排上（前面还有图在画）',
           detail: msg,
           hint: '不用反复点。等前面那张画完，再点「重试」就行；也可以过一会儿再试。',
         }, prompt);
         $('#hint').textContent = '前面还有图在画，等一会儿再点「重试」';
       } else if (r.status === 401) {
-        showErrorCard(prog, { message: '登录已失效', detail: '请刷新页面重新登录。' }, prompt);
+        showErrorCard(rec.prog, { message: '登录已失效', detail: '请刷新页面重新登录。' }, prompt);
         $('#hint').textContent = '登录已失效，刷新页面重新登录';
       } else {
-        showErrorCard(prog, { message: '请求被拒绝：' + msg, detail: `HTTP ${r.status}` }, prompt);
+        showErrorCard(rec.prog, { message: '请求被拒绝：' + msg, detail: `HTTP ${r.status}` }, prompt);
         $('#hint').textContent = '';
       }
       return;
@@ -751,29 +1099,42 @@ async function generate() {
         if (!line) continue;
         let evt; try { evt = JSON.parse(line.slice(6)); } catch { continue; }
         if (evt.type === 'stage') {
-          prog.setStage(evt.stage, evt.label);
+          rec.stage = evt.stage; rec.label = evt.label || '';
+          rec.prog.setStage(evt.stage, evt.label);
           if (evt.stage === 'generating') $('#hint').textContent = '模型正在画，这一步最久（通常 20～50 秒）…';
         } else if (evt.type === 'error') {
-          mine.remove();                       // 服务端已经把这条失败的消息撤了，界面也别留着
-          showErrorCard(prog, evt, prompt);
+          rec.mine.remove();                   // 服务端已经把这条失败的消息撤了
+          rec.prog.row.remove();
+          if (state.conv && state.conv.id === convId) showErrorCard(rec.prog, evt, prompt);
+          else toast(`「另一个对话」生成失败：${String(evt.message || '').slice(0, 40)}`, true);
           finished = true;
         } else if (evt.type === 'done') {
-          prog.done();
-          prog.row.remove();
-          $('#stream').appendChild(assistantCard(evt.message));
-          scrollDown();
-          state.conv = await api(`/api/conversations/${state.conv.id}`);
-          $('#convTitle').textContent = state.conv.title;
-          await loadConversations();
-          $('#hint').textContent = `✅ 完成，用时 ${evt.elapsed.toFixed(1)} 秒`;
+          rec.prog.done();
           finished = true;
+          let updated = null;
+          try { updated = await api(`/api/conversations/${convId}`); } catch { /* 拉不到就只提示 */ }
+          const watching = state.conv && state.conv.id === convId;
+          rec.prog.row.remove();
+          if (watching && updated) {
+            state.conv = updated;
+            $('#convTitle').textContent = updated.title || state.conv.title;
+            renderConversation();               // 整屏按服务端数据重建，避免重复/错位
+            $('#hint').textContent = `✅ 完成，用时 ${evt.elapsed.toFixed(1)} 秒`;
+          } else {
+            // 【2026-11-06】用户已经切到别的对话：绝不把图贴到当前屏幕
+            const n = (evt.message && evt.message.images && evt.message.images.length) || 1;
+            state.unread.add(convId);
+            toast(`「${(updated && updated.title) || '另一个对话'}」已出 ${n} 张，点左侧对话查看`);
+          }
+          await loadConversations();
+          renderConvList();
         }
       }
     }
     if (!finished) {
       // 流干净地结束了，但既没有 done 也没有 error（上游/中间设备把连接掐了）
       mine.remove();
-      showErrorCard(prog, {
+      showErrorCard(rec.prog, {
         message: '连接中断',
         detail: '连接在出图前就断了 —— 可能是服务器重启、网络抖动，或上游把连接掐了。可以重试。',
       }, prompt);
@@ -783,32 +1144,51 @@ async function generate() {
     //    现在无论哪种失败，卡片都必须收敛到终态。
     mine.remove();
     if (e.name === 'AbortError' || state.stoppedByUser) {
-      prog.error('已停止', '这次生成已中止：上游请求也一并断开了，不会再继续占用额度。');
+      rec.prog.error('已停止', '这次生成已中止：上游请求也一并断开了，不会再继续占用额度。');
       $('#hint').textContent = '已停止（提示词已放回输入框，可直接再生成）';
     } else {
-      showErrorCard(prog, {
+      showErrorCard(rec.prog, {
         message: '连接中断：' + (e.message || '未知错误'),
         detail: '与服务器的连接断了（可能服务器重启或网络抖动）。可以重试。',
       }, prompt);
       $('#hint').textContent = '';
     }
   } finally {
-    state.streaming = false;
-    state.abort = null;
-    state.canStop = false;
+    try { clearInterval(rec.ticker); } catch { /* 没起过 */ }
+    state.streams.delete(convId);
     state.stoppedByUser = false;
-    $('#btnSend').disabled = false;
-    $('#btnSend').textContent = '生成';
-    $('#btnSend').classList.remove('btn-stop');
+    refreshConvUI();
+    renderConvList();
+    updateDocTitle();
+    // 同一个对话里排着的下一个任务：用户还看着它就自动接着跑（不打断、不丢）
+    const q = state.queues.get(convId) || [];
+    if (q.length && state.conv && state.conv.id === convId) {
+      const next = q.shift();
+      state.queues.set(convId, q);
+      toast('接着跑排队中的下一个任务');
+      generate(next);
+    }
   }
 }
 
 /** 点「停止」：中断这次生成（服务端 monitor 到连接断开后会同时断掉上游请求） */
-function stopGeneration() {
-  if (!state.streaming) return;
+async function stopGeneration() {
+  const convId = state.conv && state.conv.id;
+  const rec = convId && state.streams.get(convId);
+  if (!rec) return;
   state.stoppedByUser = true;
   $('#hint').textContent = '正在停止…';
-  try { state.abort?.abort(); } catch { /* 已经结束了 */ }
+  // 【2026-11-06】断线不再中止任务，所以"停止"必须显式告诉服务端
+  try {
+    await fetch(`/api/conversations/${convId}/stop`, { method: 'POST', credentials: 'same-origin' });
+  } catch { /* 服务端已经结束 */ }
+  if (rec.detached) {
+    state.streams.delete(convId);
+    try { rec.prog.row.remove(); } catch { /* 已移除 */ }
+    refreshConvUI();
+    return;
+  }
+  try { rec.ac.abort(); } catch { /* 已经结束了 */ }
 }
 
 
@@ -1001,13 +1381,14 @@ $('#prompt').addEventListener('paste', (e) => {
 
 // ------------------------------------------------------------------ 交互
 $('#btnNew').addEventListener('click', async () => {
-  if (state.streaming) { toast('正在生成中，等这一张画完再新建', true); return; }
+  // 【2026-11-06】别的对话在生成也能新建：各对话的流是独立的
+
   await newConversation();
   $('#prompt').focus();
 });
 $('#btnSend').addEventListener('click', () => {
   // 生成中这颗按钮就是「停止」
-  if (state.streaming && state.canStop) { stopGeneration(); return; }
+  if (state.conv && state.streams.has(state.conv.id)) { stopGeneration(); return; }
   generate();
 });
 $('#btnMenu')?.addEventListener('click', () => $('.sidebar').classList.toggle('open'));

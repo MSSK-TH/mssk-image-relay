@@ -222,7 +222,7 @@ button { font-family: inherit; }
 /* 卡片里的图：整张都看得见（按屏高缩），不再被挤出去；
    要看原尺寸点开预览即可（原文件一直是原分辨率） */
 .img-wrap { position: relative; width: fit-content; max-width: 100%; margin: 0 auto; }
-.card img.gen {
+.card canvas.gen, .card img.gen {
   display: block; max-width: 100%;
   max-height: min(64vh, 620px);      /* 关键：限高，整张图一屏能看全 */
   width: auto; height: auto;
@@ -416,3 +416,27 @@ select {
   padding: 4px 12px; font-size: 12px; cursor: pointer;
 }
 .update-bar .act:hover { background: rgba(255, 255, 255, .3); }
+
+/* [2026-11-05] 动图播放器：sprite sheet + 速度档位（对齐官方 8 档） */
+.sprite-frame { display:flex; justify-content:center; }
+.sprite-note { font-size:11px; opacity:.55; }
+.sprite-box { width: 100%; display: flex; flex-direction: column; gap: 8px; }
+/* 【2026-11-06】原来写 width:100% + .img-wrap{width:fit-content} 会互相打架：
+   画布被拉到容器宽度、比例被压扁并裁掉右边。改成和 img.gen 完全同一套规则：
+   用 canvas 的固有像素尺寸(412x466)显示，只限高不限宽。 */
+.sprite-canvas { display: block; max-width: 100%; max-height: min(64vh, 620px);
+  width: auto; height: auto; border-radius: 12px; cursor: zoom-in; background: #fff; }
+.anim-bar { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.speed-bar { display: flex; gap: 4px; flex-wrap: wrap; flex: 1; }
+.speed-btn {
+  padding: 3px 9px; font-size: 12px; line-height: 1.4;
+  border: 1px solid var(--line, #e5e5e5); border-radius: 999px;
+  background: transparent; color: inherit; cursor: pointer;
+  transition: background .15s, border-color .15s;
+}
+.speed-btn:hover { background: rgba(0,0,0,.04); }
+.speed-btn.on { background: #111; color: #fff; border-color: #111; }
+@media (prefers-color-scheme: dark) {
+  .speed-btn.on { background: #fff; color: #111; border-color: #fff; }
+  .speed-btn:hover { background: rgba(255,255,255,.08); }
+}
