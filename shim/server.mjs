@@ -27,7 +27,7 @@
 import http from 'node:http';
 import fs from 'node:fs';
 import { createHash } from 'node:crypto';
-import { generateViaWeb, getConversationLeaf, WEB, listWebModels, setSurfaceMode, getSurfaceMode } from './webpipe.mjs';
+import { generateViaWeb, getConversationLeaf, WEB, listWebModels, setSurfaceMode, getSurfaceMode, webCredentialStatus, probeWebCredentials } from './webpipe.mjs';
 
 /* ============================================================================
  * 对话续接映射（2026-10-27）
@@ -85,7 +85,7 @@ const CFG = {
   apiKey: process.env.API_KEY || '',
   timeoutMs: Number(process.env.TIMEOUT_MS || 300000),
   // 对外声明的模型名：必须是 Codex 期望的图片模型名
-  imageModels: (process.env.IMAGE_MODELS || 'gpt-image-2,codex-gpt-image-2').split(',').map((s) => s.trim()).filter(Boolean),
+  imageModels: (process.env.IMAGE_MODELS || 'gpt-image-2,codex-gpt-image-2,gpt-image-2.6-flare,codex-gpt-image-2.6-flare').split(',').map((s) => s.trim()).filter(Boolean),
   logLevel: process.env.LOG_LEVEL || 'info',
 };
 
@@ -799,9 +799,28 @@ const server = http.createServer(async (req, res) => {
   const p = url.pathname;
 
   // 健康检查（容器探活 / 人工排查）
-  if (p === '/health') return json(res, 200, { ok: true, upstream: `${CFG.relayBase}/v1/responses`, model: CFG.relayModel });
+  if (p === '/health') {
+    // 【2026-11-18】把"网页管线凭据是否过期"暴露出来：过期时站点/日志能一眼看到，
+    // 否则只会表现为"图变静态、只出一张"，很难想到是 cookie 到期。
+    let web = null;
+    try { web = webCredentialStatus(); } catch { web = null; }
+    return json(res, 200, {
+      ok: true, upstream: `${CFG.relayBase}/v1/responses`, model: CFG.relayModel,
+      web: WEB.enabled ? { enabled: true, ...(web || {}) } : { enabled: false },
+    });
+  }
 
   // 【内部用】网页模式可选的模型列表（站点直接问 shim，不经 new-api）
+  // 【2026-11-18】主动探凭据：cookie 过期时这里直接返回过期时间，不用等出图才暴露
+  if (p === '/web/creds') {
+    try {
+      const r = await probeWebCredentials();
+      return json(res, 200, { ok: true, ...r });
+    } catch (e) {
+      return json(res, 200, { ok: false, error: String(e.message).slice(0, 200) });
+    }
+  }
+
   if (p === '/web/models') {
     try {
       const info = await listWebModels(String(url.searchParams.get('mode') || ''));
@@ -965,9 +984,12 @@ const server = http.createServer(async (req, res) => {
   // 单张出图：**按模型名选管线**（2026-10-16）
   //   · gpt-image-2        → 网页管线（picture_v2）优先，失败再回退原生端点
   //   · codex-gpt-image-2  → 只走原生端点（订阅 OAuth 的 /codex/images/*）
+  //   · gpt-image-2.6-*    → 只走原生端点（2026-11-18 实测 /codex/images 认 2.6；
+  //                          网页管线的 picture_v2 只认 2.x 的名字，走网页必然失败）
   // 原生也不可用时，最后才走 /responses + 图像工具。
   if (WEB.enabled) setSurfaceMode(webMode);
-  const isCodexModel = /^codex-/i.test(model);
+  const is26Model = /^gpt-image-2\./i.test(model.replace(/^codex-/i, ''));
+  const isCodexModel = /^codex-/i.test(model) || is26Model;
   const nativeModel = model.replace(/^codex-/i, '') || 'gpt-image-2';
   let degradedReason = '';          // 非空 = 这次是降级路径出的图（要上报）
   const generateOne = async () => {

@@ -122,7 +122,7 @@ const CFG = {
   // 原生路用的**图像模型名**（老路的 relayModel 是对话模型，两者不是一回事）
   imageModel: process.env.IMAGE_MODEL || 'gpt-image-2',
   // 可选的生图模型：gpt-image-2 = 网页管线优先；codex-gpt-image-2 = 只走原生
-  imageModelChoices: ['gpt-image-2', 'codex-gpt-image-2'],
+  imageModelChoices: ['gpt-image-2', 'codex-gpt-image-2', 'gpt-image-2.6-flare', 'codex-gpt-image-2.6-flare'],
   // 原生路的硬上限：慢图（4K/复杂构图）不该被 300s 掐掉；
   // 上游空闲检测由网关（imagegen-shim）负责，这里只兜底
   nativeWallMs: Number(process.env.NATIVE_WALL_MS || 900000),
@@ -376,16 +376,21 @@ function buildInput(conv, { prompt, refDataUrls = [] }) {
  *   所以按实测表来，不然用户选了就 400。
  */
 const EFFORT_BY_MODEL = {
-  // 【2026-11-18 实测】上游仍未支持 ultra / ultrafast：
-  //   Invalid value: 'ultrafast'. Supported values are: 'none','minimal','low','medium','high','xhigh','max'
-  // 所以这里不放进来；等上游 API 面真的支持了再加（网页管线的档位是动态读上游 preset 的，不受影响）。
+  // 【2026-11-18 实测】
+  //   · ultra：上游 200 接受，实际按 max 执行（"自动任务委派"是客户端行为）
+  //   · ultrafast：不是 effort，是 service_tier（客户端的 Fast/Ultrafast 速度档），别放这里
+  //   · minimal 五个模型全不支持；gpt-5.5 连 max 都不支持
   'gpt-5.5': ['none', 'low', 'medium', 'high', 'xhigh'],
-  'gpt-5.6-luna': ['none', 'low', 'medium', 'high', 'xhigh', 'max'],
-  'gpt-5.6-sol': ['none', 'low', 'medium', 'high', 'xhigh', 'max'],
-  'gpt-5.6-terra': ['none', 'low', 'medium', 'high', 'xhigh', 'max'],
-  'gpt-6-astra': ['none', 'low', 'medium', 'high', 'xhigh', 'max'],
+  'gpt-5.6-luna': ['none', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+  'gpt-5.6-sol': ['none', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+  'gpt-5.6-terra': ['none', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+  'gpt-6-astra': ['none', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+  'gpt-6.1-sol': ['none', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+  'gpt-6.1-terra': ['none', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+  'gpt-6.2-sol': ['none', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+  'gpt-6.2-astra': ['none', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
 };
-const DEFAULT_EFFORTS = ['none', 'low', 'medium', 'high', 'xhigh', 'max'];
+const DEFAULT_EFFORTS = ['none', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
 const effortsFor = (model) => EFFORT_BY_MODEL[model] || DEFAULT_EFFORTS;
 
 /** 可用模型清单：从上游 /v1/models 拉，只留支持 Responses、且不是图片模型的
