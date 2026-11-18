@@ -376,6 +376,9 @@ function buildInput(conv, { prompt, refDataUrls = [] }) {
  *   所以按实测表来，不然用户选了就 400。
  */
 const EFFORT_BY_MODEL = {
+  // 【2026-11-18 实测】上游仍未支持 ultra / ultrafast：
+  //   Invalid value: 'ultrafast'. Supported values are: 'none','minimal','low','medium','high','xhigh','max'
+  // 所以这里不放进来；等上游 API 面真的支持了再加（网页管线的档位是动态读上游 preset 的，不受影响）。
   'gpt-5.5': ['none', 'low', 'medium', 'high', 'xhigh'],
   'gpt-5.6-luna': ['none', 'low', 'medium', 'high', 'xhigh', 'max'],
   'gpt-5.6-sol': ['none', 'low', 'medium', 'high', 'xhigh', 'max'],
@@ -1219,7 +1222,7 @@ async function handleRequest(req, res) {
             // 网页管线的三个上游参数（白名单校验，别把任意字符串丢给上游）
             webMode: ['chat', 'work'].includes(String(b.web_mode || '')) ? String(b.web_mode) : '',
             webModel: /^[a-z0-9][a-z0-9._-]{0,63}$/i.test(String(b.web_model || '')) ? String(b.web_model) : '',
-            webEffort: /^[a-z]{0,16}$/i.test(String(b.web_effort || '')) ? String(b.web_effort) : '',
+            webEffort: /^[a-z]{0,24}$/i.test(String(b.web_effort || '')) ? String(b.web_effort) : '',
             ratio: String(b.ratio || '').slice(0, 12),
             // 透明底：前端传 true 或 'transparent' 都认；只折提示词、不传上游参数
             background: (b.transparent === true || b.background === 'transparent') ? 'transparent' : '',

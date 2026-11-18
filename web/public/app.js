@@ -52,7 +52,7 @@ const REF_MAX = 4;
 const REF_MAX_MB = 8;
 const EFFORT_LABEL = {
   none: '无（最快）', minimal: '最低', low: '低', medium: '中',
-  high: '高', xhigh: '极高', max: '最高', ultra: 'Ultra',
+  high: '高', xhigh: '极高', max: '最高', ultra: 'Ultra', ultrafast: '极速',
 };
 
 // ------------------------------------------------------------------ 请求
