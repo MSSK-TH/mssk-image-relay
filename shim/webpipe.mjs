@@ -237,6 +237,8 @@ export function getCookiePoolState() {
 }
 
 let cookieCache = { at: 0, value: '' };
+// 【2026-11-18】记住"最近一次发现 cookie/JWT 已过期"的时间，供 /health 暴露给站点
+let lastExpiredAt = 0;
 
 /**
  * 【2026-10-16】cookie 里带着 `oai-chat-surface-mode=work` / `codex_composer_mode=work`，
@@ -341,6 +343,7 @@ async function getAccessToken(force = false) {
       + `，网页管线现在必然 401，全部会回退原生端点`);
   }
   tokenCache.set(_cname, { value: tok, expires: exp });
+  if (jwtExp && jwtExp < Date.now()) lastExpiredAt = jwtExp;
   return tok;
 }
 
@@ -409,10 +412,26 @@ async function resolveModel(token, force = false) {
   const j = JSON.parse(text);
   const slugs = (j.models || []).map((m) => m.slug).filter(Boolean);
   const def = j.default_model_slug || '';
-  const pick = def && slugs.includes(def) ? def : slugs[0];
+  // 【2026-11-18】关键修正：default_model_slug 只是"版本名"（如 gpt-6），
+  //   **对话接口要的是 preset 的 model_slug**（gpt-6-thinking / gpt-6-instant）。
+  //   实测发 gpt-6 会被上游判 422 Invalid conversation body；网页端自己发的是 gpt-6-thinking。
+  const presets = [];
+  for (const v of j.versions || []) {
+    for (const p2 of v.intelligence_presets || []) {
+      if (p2 && p2.model_slug) presets.push({ slug: String(p2.model_slug), lane: String(p2.lane || '') });
+    }
+  }
+  const thinking = presets.find((x) => x.lane === 'thinking' && slugs.includes(x.slug));
+  const instant = presets.find((x) => x.lane === 'instant' && slugs.includes(x.slug));
+  const defThinking = def ? `${def}-thinking` : '';
+  const pick = (thinking && thinking.slug)
+    || (slugs.includes(defThinking) ? defThinking : '')
+    || (def && slugs.includes(def) ? def : '')
+    || (instant && instant.slug)
+    || slugs[0];
   if (!pick) throw new Error('模型表为空，无法选择');
   modelCache = { at: Date.now(), value: pick, count: slugs.length };
-  log(`动态选模型 ${pick}（账号默认=${def || '-'}，可选 ${slugs.length} 个）`);
+  log(`动态选模型 ${pick}（版本默认=${def || '-'}，thinking 预设=${thinking ? thinking.slug : '-'}，可选 ${slugs.length} 个）`);
   return pick;
 }
 
@@ -568,24 +587,19 @@ async function uploadImage(token, dataUrl, index = 1) {
 async function prepare(token, sentinel, prompt, parts, model) {
   const cookie = readCookie();
   const p = '/backend-api/f/conversation/prepare';
+  // 【2026-11-18】按网页端真实 /f/conversation/prepare 请求对齐（抓包得到）：
+  //   网页端只发这几个字段；我们之前塞 messages/partial_query/system_hints 是多余的。
   const body = {
+    client_prepare_state: 'sent',
     action: 'next',
-    fork_from_shared_post: false,
-    parent_message_id: crypto.randomUUID(),
     model,
-    client_prepare_state: 'success',
-    timezone_offset_min: -480,
+    parent_message_id: 'client-created-root',
     timezone: 'Asia/Shanghai',
-    conversation_mode: { kind: 'primary_assistant' },
-    system_hints: ['picture_v2'],
-    partial_query: {
-      id: crypto.randomUUID(),
-      author: { role: 'user' },
-      content: { content_type: parts.length > 1 ? 'multimodal_text' : 'text', parts },
-    },
-    supports_buffering: true,
-    supported_encodings: ['v1'],
-    client_contextual_info: { app_name: 'chatgpt.com' },
+    timezone_offset_min: -480,
+    is_do_not_remember: false,
+    local_function_names: ['local.continue_in_work'],
+    client_prepare_dispatch: 'debounced',
+    client_prepare_source: 'composer_editor_state',
   };
   const r = await fetch(BASE + p, {
     method: 'POST',
@@ -973,39 +987,62 @@ async function generateViaWebInner({
       id: r.file_id, mimeType: r.mime, name: r.name, size: r.size, width: r.width, height: r.height,
     }));
   }
+  // 【2026-11-18】按网页端真实请求对齐（抓包：/backend-api/f/conversation）
+  //   关键差异：**新对话的 parent_message_id 必须是 'client-created-root'**，
+  //   随机 UUID 会被上游判 422 Invalid conversation body。
+  //   同时补上网页端会带的 turn_attribution / is_do_not_remember / local_function_names /
+  //   genui_state_snapshots，去掉它已不再发送的 conversation_mode / enable_message_followups /
+  //   supports_buffering / paragen_cot_summary_display_override / force_parallel_switch。
+  // 【2026-11-18】按网页端真实 /f/conversation 请求对齐（抓包实锤）：
+  //   · client_prepare_state 必须是 'success'（我们原来发 'sent' → 422）
+  //   · **没有 system_hints**（picture_v2 那套已废弃，带上会被判非法 body）
+  //   · 消息 metadata 只留 automation_creation_attribution
+  const msgId = crypto.randomUUID();
   const body = {
+    turn_attribution: { turn_trigger: 'composer' },
     action: 'next',
-    messages: [{
-      id: crypto.randomUUID(),
-      author: { role: 'user' },
-      create_time: Date.now() / 1000,
-      content: { content_type: refs.length ? 'multimodal_text' : 'text', parts },
-      metadata,
-    }],
-    parent_message_id: parentMessageId || crypto.randomUUID(),
     model,
-    client_prepare_state: 'sent',
-    timezone_offset_min: -480,
+    parent_message_id: conversationId ? (parentMessageId || 'client-created-root') : 'client-created-root',
     timezone: 'Asia/Shanghai',
-    conversation_mode: { kind: 'primary_assistant' },
-    enable_message_followups: true,
-    system_hints: ['picture_v2'],
-    supports_buffering: true,
-    supported_encodings: ['v1'],
+    timezone_offset_min: -480,
+    is_do_not_remember: false,
     client_contextual_info: {
-      is_dark_mode: false, time_since_loaded: 1200, page_height: 1072, page_width: 1724,
-      pixel_ratio: 1.2, screen_height: 1440, screen_width: 2560, app_name: 'chatgpt.com',
+      app_name: 'chatgpt.com',
+      app_surface: 'codex_browser',
+      has_web_push_capabilities: true,
+      web_push_notification_permission: 'default',
     },
-    paragen_cot_summary_display_override: 'allow',
-    force_parallel_switch: 'auto',
+    local_function_names: ['local.continue_in_work'],
+    messages: [{
+      author: { metadata: {}, name: null, role: 'user' },
+      channel: null,
+      content: { content_type: refs.length ? 'multimodal_text' : 'text', parts },
+      create_time: Date.now() / 1000,
+      end_turn: null,
+      id: msgId,
+      metadata: {
+        ...(refs.length ? { attachments: refs.map((r) => ({ id: r.file_id, mimeType: r.mime, name: r.name, size: r.size, width: r.width, height: r.height })) } : {}),
+        automation_creation_attribution: { origin: 'conversation', flow_id: msgId },
+      },
+      recipient: 'all',
+      status: 'finished_successfully',
+      update_time: null,
+      weight: 1,
+    }],
+    supported_encodings: ['v1'],
+    genui_state_snapshots: [],
+    client_prepare_state: 'success',
   };
   // ★ 续接同一个对话（2026-10-27 实测通过）：带上 conversation_id，
   //   后端就会把这条消息挂到 parent_message_id 指的那个节点下，不再新建对话。
   if (conversationId) body.conversation_id = conversationId;
   // 推理强度（thinking_effort）：实测服务端接受 minimal / low / standard / extended / max。
   // 不设白名单 —— 设了会把「轻度(minimal)」这类值静默丢掉，换档看起来没效果。
-  if (effort) {
-    body.thinking_effort = String(effort);
+  // 【2026-11-18】实测踩坑：上游会把 thinking_effort="undefined"（字符串）当非法字段 →
+  //   整个 body 被判 422 Invalid conversation body。这里只发"真实的档位字符串"。
+  const effortStr = effort === undefined || effort === null ? '' : String(effort).trim();
+  if (effortStr && effortStr !== 'undefined' && effortStr !== 'null' && effortStr !== 'auto') {
+    body.thinking_effort = effortStr;
   }
 
   // 【2026-11-06】只锁"新建对话"这一个动作，不锁普通请求。
@@ -1033,6 +1070,7 @@ async function generateViaWebInner({
       // 先用账号默认模型重试一次，能出图就走网页管线。
       for (let attempt = 0; ; attempt++) {
         body.model = bodyModel;
+        if (process.env.WEB_DEBUG_BODY === '1') log('  [DEBUG body] ' + JSON.stringify(body));
         r = await fetch(BASE + p, {
           method: 'POST',
           headers: headers(cookie, token, {
@@ -1319,6 +1357,42 @@ export async function getConversationLeaf(conversationId, token, cookieName = ''
     return accountCtx.run({ cookieName }, run);
   }
   return run();
+}
+
+/**
+ * 主动探一次每个号的凭据是否还有效（一次 /api/auth/session，纯读，不生成图）。
+ * 用于 /web/creds：cookie 过期时接口会明确告诉调用方，而不是"出图变静态"。
+ */
+export async function probeWebCredentials() {
+  const files = listPool();
+  const out = [];
+  for (const name of files) {
+    try {
+      const r = await accountCtx.run({ cookieName: name }, async () => {
+        const tok = await getAccessToken(true);
+        const exp = jwtExpMs(tok);
+        return { ok: true, expiresAt: exp ? new Date(exp).toISOString() : null, expired: !!(exp && exp < Date.now()) };
+      });
+      out.push({ account: name, ...r });
+    } catch (e) {
+      out.push({ account: name, ok: false, error: String(e.message).slice(0, 120) });
+    }
+  }
+  return { accounts: out, anyExpired: out.some((a) => a.expired), anyInvalid: out.some((a) => a.ok === false) };
+}
+
+/** 网页管线凭据状态（给 /health 用，别把 token 本身吐出去） */
+export function webCredentialStatus() {
+  const now = Date.now();
+  const entries = [...tokenCache.entries()].map(([name, v]) => ({
+    account: name, expiresAt: v && v.expires ? new Date(v.expires).toISOString() : null,
+    expired: !!(v && v.expires && v.expires < now),
+  }));
+  return {
+    expired: entries.some((e) => e.expired) || (lastExpiredAt && lastExpiredAt < now && !entries.length),
+    lastExpiredAt: lastExpiredAt ? new Date(lastExpiredAt).toISOString() : null,
+    accounts: entries,
+  };
 }
 
 export const WEB = {

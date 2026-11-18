@@ -85,7 +85,11 @@ const CFG = {
   apiKey: process.env.API_KEY || '',
   timeoutMs: Number(process.env.TIMEOUT_MS || 300000),
   // 对外声明的模型名：必须是 Codex 期望的图片模型名
-  imageModels: (process.env.IMAGE_MODELS || 'gpt-image-2,codex-gpt-image-2,gpt-image-2.6-flare,codex-gpt-image-2.6-flare').split(',').map((s) => s.trim()).filter(Boolean),
+  imageModels: (process.env.IMAGE_MODELS || 'gpt-image-2.6-flare,codex-gpt-image-2.6-flare,gpt-image-2.6-sunburst,codex-gpt-image-2.6-sunburst,gpt-image-2,codex-gpt-image-2').split(',').map((s) => s.trim()).filter(Boolean),
+  // 【2026-11-18】原生端点（/codex/images/*）默认用哪个模型。
+  //   留空 = 原样透传（老行为，gpt-image-2）
+  //   设成 gpt-image-2.6-flare = 网页管线失败回退到原生时，自动升级到 2.6
+  nativeUpgradeModel: (process.env.NATIVE_UPGRADE_MODEL || '').trim(),
   logLevel: process.env.LOG_LEVEL || 'info',
 };
 
@@ -974,6 +978,9 @@ const server = http.createServer(async (req, res) => {
       if (!webMode || webMode === 'chat') { if (st.mssk_mode) webMode = String(st.mssk_mode); }
       if (!webModel && st.mssk_model) webModel = String(st.mssk_model);
       if (!webEffort && st.mssk_effort) webEffort = String(st.mssk_effort);
+  // 【2026-11-18】挡掉前端把 undefined/null 当字符串传上来的情况：
+  //   实测 thinking_effort="undefined" 会让上游判整个 body 非法（422 Invalid conversation body）。
+  if (webEffort === 'undefined' || webEffort === 'null' || webEffort === 'null') webEffort = '';
       if (!gifSpeed && st.mssk_gif_speed) gifSpeed = String(st.mssk_gif_speed);
     }
     log(`→ images/generations model=${model} n=${n} size=${body.size || '-'} quality=${body.quality || '-'}`
@@ -984,13 +991,16 @@ const server = http.createServer(async (req, res) => {
   // 单张出图：**按模型名选管线**（2026-10-16）
   //   · gpt-image-2        → 网页管线（picture_v2）优先，失败再回退原生端点
   //   · codex-gpt-image-2  → 只走原生端点（订阅 OAuth 的 /codex/images/*）
-  //   · gpt-image-2.6-*    → 只走原生端点（2026-11-18 实测 /codex/images 认 2.6；
-  //                          网页管线的 picture_v2 只认 2.x 的名字，走网页必然失败）
+  //   · gpt-image-2.6-*    → 同样先走网页管线（能出 GIF/多图），失败回退原生端点并按 2.6 出图
   // 原生也不可用时，最后才走 /responses + 图像工具。
   if (WEB.enabled) setSurfaceMode(webMode);
-  const is26Model = /^gpt-image-2\./i.test(model.replace(/^codex-/i, ''));
-  const isCodexModel = /^codex-/i.test(model) || is26Model;
-  const nativeModel = model.replace(/^codex-/i, '') || 'gpt-image-2';
+  const isCodexModel = /^codex-/i.test(model);
+  let nativeModel = model.replace(/^codex-/i, '') || 'gpt-image-2';
+  // 没点名 2.6 时，按配置把原生端点升级到新版本（网页管线的回退也走这里）
+  if (CFG.nativeUpgradeModel && !/^gpt-image-2\./i.test(nativeModel)) {
+    log(`   ⤴ 原生端点模型升级：${nativeModel} → ${CFG.nativeUpgradeModel}`);
+    nativeModel = CFG.nativeUpgradeModel;
+  }
   let degradedReason = '';          // 非空 = 这次是降级路径出的图（要上报）
   const generateOne = async () => {
     // ① 网页管线（只有非 codex-* 模型才走）
