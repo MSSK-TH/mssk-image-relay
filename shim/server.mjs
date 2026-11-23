@@ -27,7 +27,7 @@
 import http from 'node:http';
 import fs from 'node:fs';
 import { createHash } from 'node:crypto';
-import { generateViaWeb, getConversationLeaf, WEB, listWebModels, setSurfaceMode, getSurfaceMode, webCredentialStatus, probeWebCredentials } from './webpipe.mjs';
+import { generateViaWeb, getConversationLeaf, WEB, listWebModels, setSurfaceMode, getSurfaceMode, webCredentialStatus, probeWebCredentials, getWebDiag } from './webpipe.mjs';
 
 /* ============================================================================
  * 对话续接映射（2026-10-27）
@@ -828,9 +828,22 @@ const server = http.createServer(async (req, res) => {
   if (p === '/web/models') {
     try {
       const info = await listWebModels(String(url.searchParams.get('mode') || ''));
-      return json(res, 200, { ok: true, ...info, mode: getSurfaceMode() });
+      return json(res, 200, { ok: true, ...info, mode: info.mode || getSurfaceMode() });
     } catch (e) {
       return json(res, 200, { ok: false, error: String(e.message).slice(0, 200), models: [] });
+    }
+  }
+
+  // 【2026-11-23】网页管线诊断快照（需带 shim API Key，脱敏不含 prompt/cookie/token，便于排查降级与冷却）
+  if (p === '/web/diag') {
+    if (CFG.apiKey) {
+      const auth = req.headers.authorization || '';
+      if (auth !== `Bearer ${CFG.apiKey}`) return apiError(res, 401, 'invalid api key', 'authentication_error');
+    }
+    try {
+      return json(res, 200, { ok: true, ...getWebDiag() });
+    } catch (e) {
+      return json(res, 500, { ok: false, error: String(e.message).slice(0, 200) });
     }
   }
 
@@ -946,8 +959,9 @@ const server = http.createServer(async (req, res) => {
     n = 1; // Codex 的 edits 语义是一次一张
     effPrompt = prompt || '参考这张图生成一张图';
     const totalKb = images.reduce((sum, i) => sum + Buffer.from(i.b64, 'base64').length / 1024, 0);
+    if (/^(none|undefined|null|auto)$/i.test(String(webEffort || '').trim())) webEffort = '';
     log(`→ images/edits model=${model} images=${images.length} 共${totalKb.toFixed(0)}KB`
-      + ` web=${webMode}/${webModel || 'auto'} prompt=${(prompt || '(空)').slice(0, 50)}`
+      + ` web=${webMode}/${webModel || 'auto'}/${webEffort || 'none'} prompt=${(prompt || '(空)').slice(0, 50)}`
       + `${isTestReq(req, null) ? ' [TEST]' : ''}`);
   } else {
     // ---- /v1/images/generations ----
@@ -978,13 +992,12 @@ const server = http.createServer(async (req, res) => {
       if (!webMode || webMode === 'chat') { if (st.mssk_mode) webMode = String(st.mssk_mode); }
       if (!webModel && st.mssk_model) webModel = String(st.mssk_model);
       if (!webEffort && st.mssk_effort) webEffort = String(st.mssk_effort);
-  // 【2026-11-18】挡掉前端把 undefined/null 当字符串传上来的情况：
-  //   实测 thinking_effort="undefined" 会让上游判整个 body 非法（422 Invalid conversation body）。
-  if (webEffort === 'undefined' || webEffort === 'null' || webEffort === 'null') webEffort = '';
       if (!gifSpeed && st.mssk_gif_speed) gifSpeed = String(st.mssk_gif_speed);
     }
+    // 【2026-11-23】全分支统一清洗 webEffort（防 undefined/null/none/auto 漏到上游触发 422）
+    if (/^(none|undefined|null|auto)$/i.test(String(webEffort || '').trim())) webEffort = '';
     log(`→ images/generations model=${model} n=${n} size=${body.size || '-'} quality=${body.quality || '-'}`
-      + `${webModel || webMode !== 'chat' ? ` web=${webMode}/${webModel || 'auto'}` : ''} prompt=${prompt.slice(0, 60)}`
+      + `${webModel || webEffort || webMode !== 'chat' ? ` web=${webMode}/${webModel || 'auto'}/${webEffort || 'none'}` : ''} prompt=${prompt.slice(0, 60)}`
       + `${isTestReq(req, body) ? ' [TEST]' : ''}`);
   }
 
@@ -993,7 +1006,7 @@ const server = http.createServer(async (req, res) => {
   //   · codex-gpt-image-2  → 只走原生端点（订阅 OAuth 的 /codex/images/*）
   //   · gpt-image-2.6-*    → 同样先走网页管线（能出 GIF/多图），失败回退原生端点并按 2.6 出图
   // 原生也不可用时，最后才走 /responses + 图像工具。
-  if (WEB.enabled) setSurfaceMode(webMode);
+  // 【2026-11-23】不再写全局 setSurfaceMode(webMode)，改由 generateViaWeb({ mode: webMode }) 走 AsyncLocalStorage 按请求隔离
   const isCodexModel = /^codex-/i.test(model);
   let nativeModel = model.replace(/^codex-/i, '') || 'gpt-image-2';
   // 没点名 2.6 时，按配置把原生端点升级到新版本（网页管线的回退也走这里）
@@ -1020,6 +1033,7 @@ const server = http.createServer(async (req, res) => {
           w = await generateViaWeb({
             prompt: effPrompt,
             refDataUrls,
+            mode: webMode,
             model: webModel,
             effort: webEffort,
             conversationId: saved?.conversationId || '',
@@ -1033,7 +1047,7 @@ const server = http.createServer(async (req, res) => {
           if (!saved) throw e;
           log(`   ↩️ 续接失败（${String(e.message).slice(0, 100)}）→ 丢掉记录，改新建对话重试`);
           forgetConv(webConvKey);
-          w = await generateViaWeb({ prompt: effPrompt, refDataUrls, model: webModel, effort: webEffort, gifSpeed, n });
+          w = await generateViaWeb({ prompt: effPrompt, refDataUrls, mode: webMode, model: webModel, effort: webEffort, gifSpeed, n });
         }
         if (w && w.b64) {
           // 记下这一轮的叶子节点，下一轮 parent_message_id 用它
@@ -1071,7 +1085,7 @@ const server = http.createServer(async (req, res) => {
           log(`   🔁 上游风控（${String(e.message).slice(0, 60)}）→ 等 ${Math.round(retryDelay / 1000)}s 换号重试一次（不降级）`);
           await new Promise((r) => setTimeout(r, retryDelay));
           try {
-            const w2 = await generateViaWeb({ prompt: effPrompt, refDataUrls, model: webModel, effort: webEffort, gifSpeed, n });
+            const w2 = await generateViaWeb({ prompt: effPrompt, refDataUrls, mode: webMode, model: webModel, effort: webEffort, gifSpeed, n });
             if (w2 && w2.b64) {
               if (webConvKey && w2.conversationId) {
                 try {
@@ -1150,7 +1164,8 @@ const server = http.createServer(async (req, res) => {
       ...(degradedReason ? { degraded: true, degraded_reason: degradedReason } : {}),
     });
   } catch (e) {
-    log(`   ❌ ${e.message}`);
+    const degradeSuffix = degradedReason ? `；[网页管线先降级：${degradedReason}]` : '';
+    log(`   ❌ ${e.message}${degradedReason ? ` | 网页先降级：${degradedReason}` : ''}`);
     // 【2026-11-06】我们自己的代码 bug：明确报错，不冒充"上游问题"
     if (e.webBug) {
       return json(res, 500, {
@@ -1168,12 +1183,22 @@ const server = http.createServer(async (req, res) => {
     }
     if (e.definitive) {
       // 上游明确判定（内容安全）—— 这是**确定的答案**，不是故障：
-      // 立刻回 400 + 结构化信息（阶段/类别/请求 ID），让调用方秒级知道原因。
+      // 立刻回 400 + 结构化信息（阶段/类别/请求 ID），同时保留网页先降级原因（过 new-api 时靠 message 透传）。
       return json(res, 400, {
-        error: { message: e.message, type: 'image_generation_user_error', param: null, code: 'moderation_blocked' },
+        error: {
+          message: `${e.message}${degradeSuffix}`,
+          type: 'image_generation_user_error', param: null, code: 'moderation_blocked',
+          ...(degradedReason ? { degraded_reason: degradedReason } : {}),
+        },
       });
     }
-    return apiError(res, e.upstream ? 502 : 500, e.message, e.upstream ? 'upstream_error' : 'server_error');
+    return json(res, e.upstream ? 502 : 500, {
+      error: {
+        message: `${e.message}${degradeSuffix}`,
+        type: 'api_error', param: null, code: e.upstream ? 'upstream_error' : 'server_error',
+        ...(degradedReason ? { degraded_reason: degradedReason } : {}),
+      },
+    });
   }
 });
 

@@ -91,6 +91,17 @@ const currentAccount = () => {
   const st = accountCtx.getStore();
   return (st && st.cookieName) || pool.current || '';
 };
+const currentSurfaceMode = () => {
+  const st = accountCtx.getStore();
+  return (st && st.surfaceMode) || surfaceMode || 'chat';
+};
+
+// 【2026-11-23】最近 30 条网页管线关键诊断事件（脱敏，不含 prompt/cookie/token），供 /web/diag 排查
+const recentDiag = [];
+function recordDiag(entry) {
+  recentDiag.push({ at: new Date().toISOString(), ...entry });
+  if (recentDiag.length > 30) recentDiag.shift();
+}
 
 /**
  * 【2026-11-06】新建对话硬闸（由"测试把账号刷出 20+ 个对话"的事故而来）。
@@ -216,11 +227,14 @@ function poolPick() {
 
 function readCookieByName(name) {
   const c = pool.cache[name];
-  if (c && Date.now() - c.at < 30000) return c.value;
-  const raw = fs.readFileSync(path.join(COOKIE_DIR, name), 'utf8').trim();
-  const v = normalizeCookie(raw);
-  pool.cache[name] = { at: Date.now(), value: v };
-  return v;
+  let raw;
+  if (c && Date.now() - c.at < 30000 && typeof c.raw === 'string') {
+    raw = c.raw;
+  } else {
+    raw = fs.readFileSync(path.join(COOKIE_DIR, name), 'utf8').trim();
+    pool.cache[name] = { at: Date.now(), raw };
+  }
+  return normalizeCookie(raw, currentSurfaceMode());
 }
 
 export function markCookieBlocked(ms = COOKIE_BLOCK_MS, reason = '') {
@@ -249,18 +263,18 @@ let surfaceMode = 'chat';   // 'chat' | 'work'
 
 export function setSurfaceMode(mode) {
   surfaceMode = mode === 'work' ? 'work' : 'chat';
-  cookieCache = { at: 0, value: '' };   // 让 cookie 重新归一化
+  cookieCache = { at: 0, value: '' };
   return surfaceMode;
 }
 
-function normalizeCookie(raw) {
+function normalizeCookie(raw, mode = currentSurfaceMode()) {
   const drop = new Set(['oai-chat-surface-mode', 'codex_composer_mode']);
   const kept = raw
     .split(';')
     .map((s) => s.trim())
     .filter(Boolean)
     .filter((p) => !drop.has(p.split('=')[0]));
-  kept.push(`oai-chat-surface-mode=${surfaceMode}`);
+  kept.push(`oai-chat-surface-mode=${mode === 'work' ? 'work' : 'chat'}`);
   return kept.join('; ');
 }
 
@@ -270,7 +284,7 @@ function readCookie() {
     // 号池为空时回退单文件
     const p = path.resolve(COOKIE_FILE);
     const raw = fs.readFileSync(p, 'utf8').trim();
-    return normalizeCookie(raw);
+    return normalizeCookie(raw, currentSurfaceMode());
   }
   return readCookieByName(name);
 }
@@ -436,21 +450,21 @@ async function resolveModel(token, force = false) {
 }
 
 export function getSurfaceMode() {
-  return surfaceMode;
+  return currentSurfaceMode();
 }
 
 /**
  * 网页模式可选的模型 —— 按 ChatGPT UI 的真实结构返回（随 surface 变）：
  *   versions[].display_text            = 模型名（"GPT-6" / "GPT-5.6 Sol"）
  *   versions[].intelligence_presets[]  = 推理档（Instant/Medium/High → slug + thinking_effort）
- * mode = 'chat' | 'work'：两种 surface 的模型表不一样，所以按 mode 各拉一次。
+ * mode = 'chat' | 'work'：两种 surface 的模型表不一样，通过 AsyncLocalStorage 隔离，不改全局状态。
  */
 export async function listWebModels(mode = '') {
-  const want = mode === 'work' ? 'work' : (mode === 'chat' ? 'chat' : surfaceMode);
-  const prev = surfaceMode;
-  surfaceMode = want;
-  cookieCache = { at: 0, value: '' };
-  try {
+  const want = mode === 'work' ? 'work' : (mode === 'chat' ? 'chat' : currentSurfaceMode());
+  const now = Date.now();
+  const files = listPool();
+  const acct = currentAccount() || files.find((f) => (pool.blocked[f] || 0) <= now) || files[0] || '';
+  return accountCtx.run({ cookieName: acct, surfaceMode: want }, async () => {
     const token = await getAccessToken();
     const cookie = readCookie();
     const p = '/backend-api/models';
@@ -460,30 +474,29 @@ export async function listWebModels(mode = '') {
     const j = JSON.parse(text);
 
     // ── 工作(Work)模式 ────────────────────────────────────────────────
-    // 模型 = slug 带 `-wm` 的那批（GPT-6 Astra / GPT-6.1 Sol / GPT-6 Luna / GPT-6 Sol /
-    // GPT-5.6 Sol|Terra|Luna）。推理档**按每个模型自带的 `thinking_efforts` 生成**，不写死：
-    //   API 里 reasoning 型模型只声明 standard / extended 两档；
-    //   另外实测 `max` 服务端接受（请求能走到出图阶段），所以额外提供「极高」；
-    //   「即时」= 不传 thinking_effort。
+    // 【2026-11-23】对照真实上游 /backend-api/models（Codex Browser work 抓包）校准：
+    //   全部 10 个 -wm 模型共用同一套 5 档 thinking_effort：
+    //   轻度(min) / 中(standard) / 高(extended) / 极高(xhigh) / 最高(max)（无即时档）。
+    //   旧版把轻度写成 minimal 会触发上游 422 Invalid conversation body。
     if (want === 'work') {
-      // 工作模式的推理档 = 网页 UI 的 5 档滑杆：轻度 / 中 / 高 / 极高 / max（**没有「即时」**）。
-      // 顺序映射到实测服务端接受的 5 个取值（minimal/low/standard/extended/max 都跑出过图）。
       const WORK_PRESETS = [
-        { title: '轻度', effort: 'minimal' },
-        { title: '中', effort: 'low' },
-        { title: '高', effort: 'standard' },
-        { title: '极高', effort: 'extended' },
-        { title: 'max', effort: 'max' },
+        { title: '轻度', effort: 'min' },
+        { title: '中', effort: 'standard' },
+        { title: '高', effort: 'extended' },
+        { title: '极高', effort: 'xhigh' },
+        { title: '最高', effort: 'max' },
       ];
       const wm = (j.models || []).filter((m) => m && String(m.slug || '').endsWith('-wm'));
       const versions = wm.map((m) => ({
         id: m.slug,
         name: String(m.title || m.slug),
         short: String(m.title || m.slug),
-        presets: WORK_PRESETS.map((p2) => ({ ...p2, slug: m.slug, lane: p2.effort === 'minimal' ? 'instant' : 'thinking' })),
+        presets: WORK_PRESETS.map((p2) => ({ ...p2, slug: m.slug, lane: 'thinking' })),
       }));
-      const list = versions.length ? versions : [{ id: 'work', name: 'GPT-6 Astra', short: 'GPT-6 Astra',
-        presets: [{ title: '即时', slug: 'gpt-6-astra-wm', effort: '', lane: 'instant' }] }];
+      const list = versions.length ? versions : [{
+        id: 'gpt-6.2-sol-wm', name: 'GPT-6.2 Sol', short: 'GPT-6.2 Sol',
+        presets: WORK_PRESETS.map((p2) => ({ ...p2, slug: 'gpt-6.2-sol-wm', lane: 'thinking' })),
+      }];
       return { default: list[0].id, defaultVersion: list[0].id, versions: list, mode: 'work' };
     }
 
@@ -510,10 +523,7 @@ export async function listWebModels(mode = '') {
       versions: list,
       mode: want,
     };
-  } finally {
-    surfaceMode = prev;
-    cookieCache = { at: 0, value: '' };
-  }
+  });
 }
 
 // ---------------------------------------------------------------- 图片尺寸
@@ -608,11 +618,15 @@ async function prepare(token, sentinel, prompt, parts, model) {
   });
   const text = await r.text();
   if (!r.ok) {
-    log(`  [METRIC] prepare HTTP ${r.status} | model=${model} | parts=${parts.length} | bodyLen=${JSON.stringify(body).length} | resp=${String(text).slice(0, 140).replace(/\s+/g, ' ')}`);
+    log(`  [METRIC] prepare HTTP ${r.status} | surface=${currentSurfaceMode()} | model=${model} | parts=${parts.length} | bodyLen=${JSON.stringify(body).length} | resp=${String(text).slice(0, 140).replace(/\s+/g, ' ')}`);
     throw new Error(`prepare HTTP ${r.status}: ${text.slice(0, 200)}`);
   }
   const conduit = JSON.parse(text).conduit_token || '';
-  if (!conduit) throw new Error('prepare 没返回 conduit_token');
+  if (!conduit) {
+    const mode = currentSurfaceMode();
+    log(`  [METRIC] prepare HTTP 200 无 conduit_token | surface=${mode} | model=${model} | parts=${parts.length} | resp=${String(text).slice(0, 160).replace(/\s+/g, ' ')}`);
+    throw new Error(`prepare 没返回 conduit_token（model=${model} surface=${mode}）`);
+  }
   return conduit;
 }
 
@@ -868,11 +882,42 @@ async function downloadAsset(token, assetId) {
  * 之后所有 readCookie()/getAccessToken() 都读上下文，不会因为别的请求改了全局 pool.current 而串号。
  */
 export async function generateViaWeb(opts = {}) {
+  const reqMode = opts.mode === 'work' ? 'work' : (opts.mode === 'chat' ? 'chat' : surfaceMode);
+  const runInner = async (account) => {
+    const tStart = Date.now();
+    try {
+      const out = await generateViaWebInner(opts);
+      recordDiag({
+        ok: true,
+        phase: 'done',
+        surface: reqMode,
+        model: out.model || opts.model || 'auto',
+        effort: opts.effort || '',
+        account: (out.cookieName || account || '').replace('.txt', ''),
+        assets: (out.assets || []).length || 1,
+        ms: Date.now() - tStart,
+      });
+      return out;
+    } catch (e) {
+      recordDiag({
+        ok: false,
+        phase: e.phase || (e.status === 422 ? 'conversation_422' : (e.status === 403 ? 'conversation_403' : 'webpipe')),
+        surface: reqMode,
+        model: opts.model || 'auto',
+        effort: opts.effort || '',
+        account: (account || '').replace('.txt', ''),
+        status: e.status || null,
+        reason: String(e.message || e).slice(0, 180),
+        ms: Date.now() - tStart,
+      });
+      throw e;
+    }
+  };
   // 【2026-11-06】新建对话 → 交给分流器：1 个给 a、2 个给 b、第 3 个排队等空号
   if (!opts.conversationId) {
     const account = await acquireAccountForNewConv();
     try {
-      return await accountCtx.run({ cookieName: account }, () => generateViaWebInner(opts));
+      return await accountCtx.run({ cookieName: account, surfaceMode: reqMode }, () => runInner(account));
     } finally {
       releaseNewConvAccount(account);
     }
@@ -884,7 +929,7 @@ export async function generateViaWeb(opts = {}) {
     poolPick();
   }
   const account = pool.current || '_default';
-  return accountCtx.run({ cookieName: account }, () => generateViaWebInner(opts));
+  return accountCtx.run({ cookieName: account, surfaceMode: reqMode }, () => runInner(account));
 }
 
 async function generateViaWebInner({
@@ -1036,12 +1081,23 @@ async function generateViaWebInner({
   // ★ 续接同一个对话（2026-10-27 实测通过）：带上 conversation_id，
   //   后端就会把这条消息挂到 parent_message_id 指的那个节点下，不再新建对话。
   if (conversationId) body.conversation_id = conversationId;
-  // 推理强度（thinking_effort）：实测服务端接受 minimal / low / standard / extended / max。
-  // 不设白名单 —— 设了会把「轻度(minimal)」这类值静默丢掉，换档看起来没效果。
-  // 【2026-11-18】实测踩坑：上游会把 thinking_effort="undefined"（字符串）当非法字段 →
-  //   整个 body 被判 422 Invalid conversation body。这里只发"真实的档位字符串"。
-  const effortStr = effort === undefined || effort === null ? '' : String(effort).trim();
-  if (effortStr && effortStr !== 'undefined' && effortStr !== 'null' && effortStr !== 'auto') {
+  // 【2026-11-23】推理强度（thinking_effort）按上游真实 /backend-api/models 校准：
+  //   · chat 思考模型：standard / extended（即时档 -instant 不接受 thinking_effort）
+  //   · work (-wm) 全部 10 个模型：min / standard / extended / xhigh / max
+  //   · 兼容旧客户端/缓存：work 下收到 minimal 自动归一为 min（上游会以 422 拒绝 minimal）
+  //   · none / undefined / null / auto 一律不发 thinking_effort
+  const reqSurface = currentSurfaceMode();
+  let effortStr = effort === undefined || effort === null ? '' : String(effort).trim();
+  if (/^(none|undefined|null|auto)$/i.test(effortStr)) effortStr = '';
+  if (effortStr === 'minimal' && (reqSurface === 'work' || String(model || '').endsWith('-wm'))) {
+    log('  ℹ️ 兼容旧参数：work 模式下 thinking_effort minimal → min（上游 422 拒绝 minimal）');
+    effortStr = 'min';
+  }
+  if (effortStr && String(model || '').endsWith('-instant')) {
+    log(`  ℹ️ ${model} 为即时档模型（不支持 thinking_effort=${effortStr}），已自动省略`);
+    effortStr = '';
+  }
+  if (effortStr) {
     body.thinking_effort = effortStr;
   }
 
@@ -1089,17 +1145,28 @@ async function generateViaWebInner({
         // 记冷却窗口，别继续踩。
         if (r.status === 403 || r.status === 422) {
           const kind = r.status === 403 ? '403-feng-kong' : '422-body-rejected';
-          log(`  [METRIC] conversation HTTP ${r.status} ${kind} | model=${bodyModel} | refs=${refs.length} | bodyLen=${JSON.stringify(body).length} | conv=${conversationId ? 'resume' : 'new'} | resp=${String(t422).slice(0, 140).replace(/\s+/g, ' ')}`);
+          log(`  [METRIC] conversation HTTP ${r.status} ${kind} | surface=${reqSurface} | model=${bodyModel} | effort=${body.thinking_effort || 'none'} | refs=${refs.length} | bodyLen=${JSON.stringify(body).length} | conv=${conversationId ? 'resume' : 'new'} | resp=${String(t422).slice(0, 140).replace(/\s+/g, ' ')}`);
         }
-        if ((r.status === 403 || r.status === 422) && /Unusual activity|Invalid conversation body/i.test(t422)) {
-          const why = /Unusual activity/i.test(t422) ? '上游风控 Unusual activity' : '上游 422 Invalid conversation body';
-          // [fix] 只冷却当前号（换下一个），不设全局冷却，不做换 model 重试
+        // 【2026-11-18】把两类错误彻底分开（之前混为一谈，导致误冷却账号、把排查方向带偏）：
+        //   ① 403 / "Unusual activity"  = 真风控 → 冷却该号、换号重试
+        //   ② 422 / "Invalid conversation body" = **我们自己的 body 非法**（字段/值写错）
+        //      → 不该冷却账号，也不该当风控；标记成 webBug 让上层直接报错、保留诊断信息
+        //      （实测成因：model 用版本名 gpt-6、带已废弃的 system_hints、thinking_effort="undefined"/"minimal"）
+        if (/Unusual activity/i.test(t422) || r.status === 403) {
+          const why = '上游风控 Unusual activity';
           markCookieBlocked(COOKIE_BLOCK_MS, why);
           log(`  ⛔ ${why} → 该号冷却 ${Math.round(COOKIE_BLOCK_MS / 60000)} 分钟，下次请求自动换号`);
-          // 【2026-11-06】把"这是风控"的标记带出去，让 server 层换号重试一次，
-          // 而不是立刻降级到原生端点（原生永远只出 1 张，等于多图/GIF 功能消失）。
           throw Object.assign(new Error(`conversation HTTP ${r.status}: ${t422.slice(0, 200)}`), {
             rateLimited: true, upstream: true, web: true, status: r.status,
+          });
+        }
+        if (r.status === 422 && /Invalid conversation body/i.test(t422)) {
+          // 我们的请求体有问题：不冷却账号、不换号重试（换号也一样失败），直接把诊断抛上去
+          log('  ‼ 422 Invalid conversation body = 请求体非法（不是风控，账号不冷却）'
+            + `；surface=${reqSurface} model=${bodyModel} effort=${body.thinking_effort || 'none'} bodyLen=${JSON.stringify(body).length}`);
+          throw Object.assign(new Error(`请求体被上游拒绝（422 Invalid conversation body）：`
+            + `model=${bodyModel} surface=${reqSurface} effort=${body.thinking_effort || 'none'} bodyLen=${JSON.stringify(body).length}`), {
+            webBug: true, upstream: false, web: true, status: 422,
           });
         }
         throw new Error(`conversation HTTP ${r.status}: ${t422.slice(0, 240)}`);
@@ -1395,6 +1462,31 @@ export function webCredentialStatus() {
   };
 }
 
+/** 网页管线诊断快照（脱敏，不含 prompt/cookie/token），供 /web/diag 排查 */
+export function getWebDiag() {
+  const now = Date.now();
+  const poolState = getCookiePoolState();
+  const blocked = {};
+  for (const [k, until] of Object.entries(poolState.blocked || {})) {
+    if (until > now) {
+      blocked[k.replace('.txt', '')] = {
+        until: new Date(until).toISOString(),
+        leftS: Math.ceil((until - now) / 1000),
+      };
+    }
+  }
+  return {
+    surfaceDefault: surfaceMode,
+    poolAccounts: (poolState.files || []).map((f) => f.replace('.txt', '')),
+    blocked,
+    newConvBusy: [...newConvBusy].map((f) => f.replace('.txt', '')),
+    breakerLeftS: breakerLeftS(),
+    breakerReason: breakerLeftS() > 0 ? breakerReason : '',
+    credentials: webCredentialStatus(),
+    recent: recentDiag.slice().reverse(),
+  };
+}
+
 export const WEB = {
   enabled: String(process.env.WEB_PIPELINE || '0') === '1',
   model: MODEL_OVERRIDE === 'auto' ? 'auto（动态）' : MODEL_OVERRIDE,
@@ -1409,7 +1501,7 @@ export const __test = {
     newConvBusy.clear(); lastNewConvByAccount.clear();
   },
   // 并发隔离自测用：把号钉进上下文后读 cookie，看会不会被"全局被改"带跑
-  accountCtx, readCookie, getAccessToken, currentAccount,
+  accountCtx, readCookie, getAccessToken, currentAccount, currentSurfaceMode, normalizeCookie, getWebDiag,
   setPoolCurrent: (n) => { pool.current = n; },
   poolSnapshot: () => ({ current: pool.current, blocked: { ...pool.blocked } }),
 };
