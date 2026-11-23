@@ -745,6 +745,39 @@ function detectEarlyRefusal(j, sinceTs = 0) {
   return ended && REFUSAL_RE.test(rep.text) ? rep.text : '';
 }
 
+/**
+ * 【2026-11-23】网页管线 thinking_effort 归一化（纯函数，可单测）。
+ * 彻底挡掉 high/medium/low/minimal 等上游 422 非法别名：
+ *   · none/undefined/null/auto 或 -instant 模型 → ''（不发 thinking_effort）
+ *   · high → extended，medium → standard（chat/work 通用）
+ *   · minimal/low → work 下 min，chat 下 standard
+ *   · chat 下 min → standard（Plus chat 思考模型只接受 standard/extended）
+ */
+function normalizeWebEffort(rawEffort, { isWork = false, model = '' } = {}) {
+  const orig = rawEffort === undefined || rawEffort === null ? '' : String(rawEffort).trim();
+  const low = orig.toLowerCase();
+  if (!low || /^(none|undefined|null|auto)$/.test(low)) return { value: '', note: '' };
+  if (String(model || '').endsWith('-instant')) {
+    return { value: '', note: `${model} 为即时档模型（不支持 thinking_effort=${orig}），已自动省略` };
+  }
+  if (low === 'high') {
+    return { value: 'extended', note: `兼容别名：thinking_effort ${orig} → extended（上游 422 拒绝 high）` };
+  }
+  if (low === 'medium') {
+    return { value: 'standard', note: `兼容别名：thinking_effort ${orig} → standard（上游 422 拒绝 medium）` };
+  }
+  if (isWork) {
+    if (low === 'minimal' || low === 'low') {
+      return { value: 'min', note: `兼容旧参数：work 模式下 thinking_effort ${orig} → min（上游 422 拒绝 ${orig}）` };
+    }
+    return { value: low, note: '' };
+  }
+  if (low === 'minimal' || low === 'low' || low === 'min') {
+    return { value: 'standard', note: `兼容别名：chat 模式下 thinking_effort ${orig} → standard（chat 思考档仅支持 standard/extended）` };
+  }
+  return { value: low, note: '' };
+}
+
 /** 从对话 JSON 里按时间戳筛出图片 asset_pointer（sinceTs=0 表示不限） */
 function collectImageIds(j, sinceTs = 0) {
   const out = [];
@@ -1137,24 +1170,16 @@ async function generateViaWebInner({
   // ★ 续接同一个对话（2026-10-27 实测通过）：带上 conversation_id，
   //   后端就会把这条消息挂到 parent_message_id 指的那个节点下，不再新建对话。
   if (conversationId) body.conversation_id = conversationId;
-  // 【2026-11-23】推理强度（thinking_effort）按上游真实 /backend-api/models 校准：
+  // 【2026-11-23】推理强度（thinking_effort）按上游真实 /backend-api/models 校准与别名兜底：
   //   · chat 思考模型：standard / extended（即时档 -instant 不接受 thinking_effort）
   //   · work (-wm) 全部 10 个模型：min / standard / extended / xhigh / max
-  //   · 兼容旧客户端/缓存：work 下收到 minimal 自动归一为 min（上游会以 422 拒绝 minimal）
-  //   · none / undefined / null / auto 一律不发 thinking_effort
+  //   · 通用别名自动归一，彻底防止 Agent/旧客户端把"高/中/轻度"误写成 high/medium/low/minimal 触发 422
   const reqSurface = currentSurfaceMode();
-  let effortStr = effort === undefined || effort === null ? '' : String(effort).trim();
-  if (/^(none|undefined|null|auto)$/i.test(effortStr)) effortStr = '';
-  if (effortStr === 'minimal' && (reqSurface === 'work' || String(model || '').endsWith('-wm'))) {
-    log('  ℹ️ 兼容旧参数：work 模式下 thinking_effort minimal → min（上游 422 拒绝 minimal）');
-    effortStr = 'min';
-  }
-  if (effortStr && String(model || '').endsWith('-instant')) {
-    log(`  ℹ️ ${model} 为即时档模型（不支持 thinking_effort=${effortStr}），已自动省略`);
-    effortStr = '';
-  }
-  if (effortStr) {
-    body.thinking_effort = effortStr;
+  const isWorkModel = reqSurface === 'work' || String(model || '').endsWith('-wm');
+  const normEffort = normalizeWebEffort(effort, { isWork: isWorkModel, model });
+  if (normEffort.note) log(`  ℹ️ ${normEffort.note}`);
+  if (normEffort.value) {
+    body.thinking_effort = normEffort.value;
   }
 
   // 【2026-11-06】只锁"新建对话"这一个动作，不锁普通请求。
@@ -1576,7 +1601,7 @@ export const __test = {
   },
   // 并发隔离与拒绝早退自测用
   accountCtx, readCookie, getAccessToken, currentAccount, currentSurfaceMode, normalizeCookie, getWebDiag,
-  extractAssistantReply, detectEarlyRefusal, REFUSAL_RE,
+  extractAssistantReply, detectEarlyRefusal, REFUSAL_RE, normalizeWebEffort,
   setPoolCurrent: (n) => { pool.current = n; },
   poolSnapshot: () => ({ current: pool.current, blocked: { ...pool.blocked } }),
 };
