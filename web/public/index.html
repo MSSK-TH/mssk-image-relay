@@ -55,13 +55,26 @@
   </aside>
 
   <main class="main">
+    <!-- 顶栏：对齐官方 ChatGPT 网页端布局 —— 左：模型+思考合并选择器｜中：聊天/工作切换｜右：通道切换 -->
     <header class="topbar">
-      <button class="icon-btn only-mobile" id="btnMenu" title="对话列表">☰</button>
-      <h1 id="convTitle">新对话</h1>
-      <div class="top-actions">
-        <div class="inline-field" id="modelField" title="选择本次生图使用的模型">
-          <span class="muted">模型</span>
-          <div id="modelSelect"></div>
+      <div class="topbar-left">
+        <button class="icon-btn only-mobile" id="btnMenu" title="对话列表">☰</button>
+        <div class="picker" id="modelPicker"></div>
+      </div>
+      <div class="topbar-center">
+        <div class="seg" id="modeGroup" role="tablist" aria-label="网页模式">
+          <button class="seg-btn active" type="button" data-mode="chat"
+            title="聊天模式（Chat）：对应 ChatGPT 网页默认聊天模式，支持 GPT-6.2 / GPT-6 / GPT-5.6 Sol（即时/中/高）。">聊天</button>
+          <button class="seg-btn" type="button" data-mode="work"
+            title="工作模式（Work）：对应 ChatGPT 网页 Work 模式，支持 5 档思考强度（轻度/中/高/极高/最高）。">工作</button>
+        </div>
+      </div>
+      <div class="topbar-right">
+        <div class="seg seg-subtle" id="pipelineGroup" role="tablist" aria-label="生图通道">
+          <button class="seg-btn active" type="button" data-pipeline="web"
+            title="网页优先：走 ChatGPT 网页管线（支持 GPT-6.2、同对话续聊改图、动图与多图）。仅在网页通道连接/服务不可用时自动兜底原生；内容安全拒画不回退。">网页优先</button>
+          <button class="seg-btn" type="button" data-pipeline="codex"
+            title="Codex 原生：直连订阅原生图像端点（独立通道，不保留多轮对话记忆，可选 2.6 Flare / Sunburst 模型）。">Codex 原生</button>
         </div>
       </div>
     </header>
@@ -95,24 +108,6 @@
           <div class="group">
             <button class="chip chip-ref" id="btnRef" type="button" title="上传 1~4 张参考图（PNG / JPEG / WebP）">＋ 参考图</button>
             <input type="file" id="refInput" accept="image/png,image/jpeg,image/webp" multiple hidden />
-          </div>
-          <div class="group" id="pipelineGroup">
-            <span class="group-label">通道</span>
-            <button class="chip active" data-pipeline="web"
-              title="网页优先：走 ChatGPT 网页管线（支持 GPT-6.2、同对话续聊改图、动图与多图）。仅在网页通道连接/服务不可用时自动兜底原生；内容安全拒画不回退。">网页优先</button>
-            <button class="chip" data-pipeline="codex"
-              title="Codex 原生：直连订阅原生图像端点（独立通道，不保留多轮对话记忆，可选 2.6 Flare / Sunburst 模型）。">Codex 原生</button>
-          </div>
-          <div class="group" id="modeGroup">
-            <span class="group-label">模式</span>
-            <button class="chip active" data-mode="chat"
-              title="聊天模式（Chat）：对应 ChatGPT 网页默认聊天模式，支持 GPT-6.2 / GPT-6 / GPT-5.6 Sol（即时/中/高）。">聊天</button>
-            <button class="chip" data-mode="work"
-              title="工作模式（Work）：对应 ChatGPT 网页 Work 模式，支持 5 档思考强度（轻度/中/高/极高/最高）。">工作</button>
-          </div>
-          <div class="group" id="effortGroup">
-            <span class="group-label">思考</span>
-            <div id="effort" title="对应 ChatGPT 网页端的思考强度档位（即时最快，档位越高思考越细）"></div>
           </div>
           <button class="btn btn-primary send" id="btnSend">生成</button>
         </div>

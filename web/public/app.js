@@ -200,63 +200,137 @@ $('#statusBannerClose')?.addEventListener('click', () => {
   if (bar) bar.hidden = true;
 });
 
-// ------------------------------------------------------------------ 自定义下拉
-function makeDropdown(root, { items, value, direction = 'down', align = 'left', onPick }) {
-  root.classList.add('dd');
+// ------------------------------------------------------------------ 顶部左侧：模型 + 思考程度 合并选择器
+const effortsForModel = (m) => state.effortsByModel[m] || [];
+let pickerCtrl = null;
+
+function initModelPicker() {
+  const root = $('#modelPicker');
+  if (!root) return null;
   root.innerHTML = '';
-  const btn = el('button', 'dd-btn');
+
+  const btn = el('button', 'picker-btn');
   btn.type = 'button';
-  btn.setAttribute('aria-haspopup', 'listbox');
-  const pop = el('div', 'dd-pop' + (direction === 'up' ? ' up' : '') + (align === 'right' ? ' right' : ''));
-  pop.setAttribute('role', 'listbox');
+  btn.setAttribute('aria-haspopup', 'dialog');
+  btn.setAttribute('aria-expanded', 'false');
+
+  const pop = el('div', 'picker-pop');
   pop.hidden = true;
   root.append(btn, pop);
 
+  let closeTimer = null;
   const close = () => {
-    pop.hidden = true; root.classList.remove('open');
+    if (closeTimer) { clearTimeout(closeTimer); closeTimer = null; }
+    pop.hidden = true;
+    root.classList.remove('open');
+    btn.setAttribute('aria-expanded', 'false');
     document.removeEventListener('mousedown', onOutside, true);
   };
   const onOutside = (e) => { if (!root.contains(e.target)) close(); };
   const open = () => {
-    pop.hidden = false; root.classList.add('open');
+    if (closeTimer) { clearTimeout(closeTimer); closeTimer = null; }
+    pop.hidden = false;
+    root.classList.add('open');
+    btn.setAttribute('aria-expanded', 'true');
     document.addEventListener('mousedown', onOutside, true);
-    pop.querySelector('.dd-opt.on')?.scrollIntoView({ block: 'nearest' });
+    pop.querySelector('.picker-opt.on')?.scrollIntoView({ block: 'nearest' });
   };
-  btn.addEventListener('click', (e) => { e.stopPropagation(); pop.hidden ? open() : close(); });
-  root.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape') return close();
-    if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
-    e.preventDefault();
-    if (pop.hidden) return open();
-    const all = [...pop.querySelectorAll('.dd-opt')];
-    const i = all.findIndex((n) => n.classList.contains('on'));
-    all[Math.min(all.length - 1, Math.max(0, i + (e.key === 'ArrowDown' ? 1 : -1)))]?.click();
-  });
 
-  return function update(newItems, newValue) {
-    const list = newItems && newItems.length ? newItems : items;
-    const val = newValue !== undefined ? newValue : value;
-    const cur = list.find((x) => x.value === val) || list[0];
+  btn.addEventListener('click', (e) => { e.stopPropagation(); pop.hidden ? open() : close(); });
+  root.addEventListener('keydown', (e) => { if (e.key === 'Escape') close(); });
+
+  const render = () => {
+    const isCodex = state.pipeline === 'codex';
+    const efforts = isCodex ? [] : effortsForModel(state.model);
+    if (!isCodex && efforts.length && !efforts.includes(state.effort)) {
+      state.effort = efforts.includes('中') ? '中' : efforts[0];
+    }
+    if (isCodex || !efforts.length) state.effort = '';
+
+    // 1) 触发按钮：模型名 + 思考程度小徽章 + 下拉箭头（完全贴合 ChatGPT 网页端左上角）
+    const displayName = state.modelLabels[state.model] || state.model || '选择模型';
+    const effortLabel = state.effort ? (EFFORT_LABEL[state.effort] || state.effort) : '';
     btn.innerHTML = '';
-    btn.append(el('span', null, cur ? cur.label : '—'), el('span', 'caret', '▾'));
-    btn.title = cur ? (cur.hint ? `${cur.label} ${cur.hint}` : cur.label) : '';
+    btn.append(el('span', 'picker-name', displayName));
+    if (!isCodex && effortLabel) btn.append(el('span', 'picker-effort', effortLabel));
+    btn.append(el('span', 'caret', '▾'));
+    btn.title = isCodex
+      ? `Codex 原生图像模型：${displayName}`
+      : `模型：${displayName}${effortLabel ? ` · 思考：${effortLabel}` : ''}（点此切换模型与思考程度）`;
+
+    // 2) 弹层内容：模型列表 + 底部固定思考程度分段条
     pop.innerHTML = '';
-    for (const it of list) {
-      const o = el('div', 'dd-opt' + (it.value === val ? ' on' : ''));
-      o.setAttribute('role', 'option');
-      o.setAttribute('aria-selected', String(it.value === val));
-      o.append(el('span', null, it.label));
-      if (it.hint) o.append(el('span', 'dim', it.hint));
-      o.addEventListener('click', (e) => { e.stopPropagation(); close(); onPick?.(it.value); });
-      pop.appendChild(o);
+
+    const secModel = el('div', 'picker-sec');
+    const headModel = el('div', 'picker-head');
+    headModel.append(el('span', null, isCodex
+      ? 'Codex 原生图像模型'
+      : `模型 · ${state.webMode === 'work' ? '工作模式' : '聊天模式'}`));
+    secModel.append(headModel);
+
+    const listBox = el('div', 'picker-list');
+    for (const m of state.models) {
+      const label = state.modelLabels[m] || m;
+      const sub = state.modelLabels[m] && state.modelLabels[m] !== m ? m : '';
+      const active = m === state.model;
+      const opt = el('button', 'picker-opt' + (active ? ' on' : ''));
+      opt.type = 'button';
+      const main = el('span', 'picker-opt-main');
+      main.append(el('span', null, label));
+      if (sub) main.append(el('span', 'picker-opt-sub', sub));
+      opt.append(main);
+      if (active) opt.append(el('span', 'picker-check', '✓'));
+      opt.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const changed = !!state.model && state.model !== m;
+        state.model = m;
+        const nextEfforts = isCodex ? [] : effortsForModel(m);
+        if (!isCodex && nextEfforts.length && !nextEfforts.includes(state.effort)) {
+          state.effort = nextEfforts.includes('中') ? '中' : nextEfforts[0];
+        }
+        savePrefs();
+        render();
+        if (changed && !isCodex) hintModelSwitch('model');
+        // Codex 无思考档、或点了当前已选模型 → 立刻收起；换了新网页模型则保持展开方便顺手选思考程度
+        if (isCodex || !nextEfforts.length || !changed) close();
+      });
+      listBox.append(opt);
+    }
+    secModel.append(listBox);
+    pop.append(secModel);
+
+    if (!isCodex && efforts.length) {
+      const secEff = el('div', 'picker-sec');
+      const headEff = el('div', 'picker-head');
+      headEff.append(el('span', null, '思考程度'));
+      const preset = (state.presetMap[state.model] || {})[state.effort];
+      if (preset && preset.slug) {
+        headEff.append(el('span', 'picker-slug', preset.slug));
+      }
+      secEff.append(headEff);
+
+      const pills = el('div', 'effort-pills');
+      for (const ef of efforts) {
+        const efLabel = EFFORT_LABEL[ef] || ef;
+        const pBtn = el('button', 'effort-pill' + (ef === state.effort ? ' on' : ''), efLabel);
+        pBtn.type = 'button';
+        pBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          state.effort = ef;
+          savePrefs();
+          render();
+          if (closeTimer) clearTimeout(closeTimer);
+          closeTimer = setTimeout(close, 150);
+        });
+        pills.append(pBtn);
+      }
+      secEff.append(pills);
+      pop.append(secEff);
     }
   };
-}
 
-// ------------------------------------------------------------------ 模型 / 思考档位
-const effortsForModel = (m) => state.effortsByModel[m] || [];
-let updateModelDd = null;
-let updateEffortDd = null;
+  return { render, close };
+}
 
 function readPrefs() {
   try { return JSON.parse(localStorage.getItem('mssk.prefs') || '{}') || {}; }
@@ -313,73 +387,15 @@ async function loadModels() {
     : (availEfforts.includes('中') ? '中' : (availEfforts[0] || ''));
 
   const pg = $('#pipelineGroup');
-  if (pg) [...pg.querySelectorAll('.chip')].forEach((c) => c.classList.toggle('active', c.dataset.pipeline === state.pipeline));
+  if (pg) [...pg.querySelectorAll('.seg-btn')].forEach((c) => c.classList.toggle('active', c.dataset.pipeline === state.pipeline));
   const mg = $('#modeGroup');
   if (mg) {
     mg.hidden = state.pipeline === 'codex';
-    [...mg.querySelectorAll('.chip')].forEach((c) => c.classList.toggle('active', c.dataset.mode === state.webMode));
-  }
-  const eg = $('#effortGroup');
-  if (eg) eg.hidden = state.pipeline === 'codex';
-
-  const mf = $('#modelField');
-  if (mf) {
-    mf.title = state.pipeline === 'codex'
-      ? 'Codex 原生图像模型（直连订阅原生端点）'
-      : `ChatGPT 网页端模型（当前：${state.webMode === 'work' ? '工作模式' : '聊天模式'}）`;
+    [...mg.querySelectorAll('.seg-btn')].forEach((c) => c.classList.toggle('active', c.dataset.mode === state.webMode));
   }
 
-  const modelItems = state.models.map((m) => ({
-    value: m,
-    label: state.modelLabels[m] || m,
-    hint: state.modelLabels[m] && state.modelLabels[m] !== m ? m : '',
-  }));
-  updateModelDd = makeDropdown($('#modelSelect'), {
-    direction: 'down', align: 'right',
-    items: modelItems,
-    value: state.model,
-    onPick: (v) => {
-      const changed = !!state.model && state.model !== v;
-      state.model = v; savePrefs(); renderEfforts();
-      if (changed && state.pipeline === 'web') hintModelSwitch('model');
-    },
-  });
-  updateEffortDd = makeDropdown($('#effort'), {
-    direction: 'up',
-    items: [],
-    value: state.effort,
-    onPick: (v) => { state.effort = v; savePrefs(); renderEfforts(); },
-  });
-  renderEfforts();
-}
-
-function renderEfforts() {
-  const modelItems = state.models.map((m) => ({
-    value: m,
-    label: state.modelLabels[m] || m,
-    hint: state.modelLabels[m] && state.modelLabels[m] !== m ? m : '',
-  }));
-  updateModelDd?.(modelItems, state.model);
-
-  const eg = $('#effortGroup');
-  if (state.pipeline === 'codex') {
-    if (eg) eg.hidden = true;
-    return;
-  }
-  const list = effortsForModel(state.model);
-  if (eg) eg.hidden = list.length === 0;
-  if (!list.length) { state.effort = ''; return; }
-  if (!list.includes(state.effort)) {
-    state.effort = list.includes('中') ? '中' : list[0];
-  }
-  // 网页管线档位本身已是中文（即时/中/高 或 轻度/中/高/极高/最高），不再重复拼括号「（中）」
-  updateEffortDd?.(
-    list.map((e) => {
-      const label = EFFORT_LABEL[e] || e;
-      return { value: e, label, hint: label !== e ? e : '' };
-    }),
-    state.effort,
-  );
+  if (!pickerCtrl) pickerCtrl = initModelPicker();
+  pickerCtrl?.render();
 }
 
 // ------------------------------------------------------------------ 对话列表
@@ -469,7 +485,6 @@ function renderConversation() {
   const stream = $('#stream');
   stream.innerHTML = '';
   const conv = state.conv;
-  $('#convTitle').textContent = conv ? conv.title : '新对话';
   if (!conv || conv.messages.length === 0) {
     stream.appendChild(buildEmpty());
     return;
@@ -1075,7 +1090,6 @@ async function generate(job) {
           rec.prog.row.remove();
           if (watching && updated) {
             state.conv = updated;
-            $('#convTitle').textContent = updated.title || state.conv.title;
             renderConversation();
             $('#hint').textContent = evt.textOnly
               ? `💬 模型回复了文字（${evt.elapsed.toFixed(1)}s），可直接继续回复`
@@ -1294,13 +1308,14 @@ $('#prompt').addEventListener('keydown', (e) => {
 function autoGrow() { const t = $('#prompt'); t.style.height = 'auto'; t.style.height = Math.min(t.scrollHeight, 180) + 'px'; }
 $('#prompt').addEventListener('input', autoGrow);
 
-// 通道切换：网页优先 / Codex 原生
+// 通道切换：网页优先 / Codex 原生（顶部右侧分段开关）
 $('#pipelineGroup').addEventListener('click', (e) => {
-  const btn = e.target.closest('.chip'); if (!btn) return;
+  const btn = e.target.closest('.seg-btn'); if (!btn) return;
   if (btn.dataset.pipeline === state.pipeline) return;
-  [...$('#pipelineGroup').querySelectorAll('.chip')].forEach((c) => c.classList.remove('active'));
+  [...$('#pipelineGroup').querySelectorAll('.seg-btn')].forEach((c) => c.classList.remove('active'));
   btn.classList.add('active');
   state.pipeline = btn.dataset.pipeline;
+  pickerCtrl?.close();
   savePrefs();
   loadModels();
   toast(state.pipeline === 'codex'
@@ -1308,13 +1323,14 @@ $('#pipelineGroup').addEventListener('click', (e) => {
     : '网页优先：走 ChatGPT 网页管线（支持同对话续聊/动图/多图，仅通道故障时回退原生）');
 });
 
-// 网页模式：聊天 / 工作
+// 网页模式：聊天 / 工作（顶部居中分段开关，对齐官方 ChatGPT 网页端）
 $('#modeGroup').addEventListener('click', (e) => {
-  const btn = e.target.closest('.chip'); if (!btn) return;
+  const btn = e.target.closest('.seg-btn'); if (!btn) return;
   if (btn.dataset.mode === state.webMode) return;
-  [...$('#modeGroup').querySelectorAll('.chip')].forEach((c) => c.classList.remove('active'));
+  [...$('#modeGroup').querySelectorAll('.seg-btn')].forEach((c) => c.classList.remove('active'));
   btn.classList.add('active');
   state.webMode = btn.dataset.mode;
+  pickerCtrl?.close();
   savePrefs();
   loadModels();
   hintModelSwitch('mode');
