@@ -60,9 +60,15 @@ function persistConvMap() {
 }
 setInterval(persistConvMap, 10000).unref?.();
 
-function rememberConv(key, conversationId, parentMessageId, cookieName) {
+function rememberConv(key, conversationId, parentMessageId, cookieName, mode = '') {
   if (!key || !conversationId) return;
-  convMap.set(key, { conversationId, parentMessageId: parentMessageId || '', cookieName: cookieName || '', at: Date.now() });
+  convMap.set(key, {
+    conversationId,
+    parentMessageId: parentMessageId || '',
+    cookieName: cookieName || '',
+    mode: mode || '',
+    at: Date.now(),
+  });
   convMapDirty = true;
 }
 function forgetConv(key) {
@@ -1036,10 +1042,40 @@ const server = http.createServer(async (req, res) => {
     nativeModel = CFG.nativeUpgradeModel;
   }
   let degradedReason = '';          // 非空 = 这次是降级路径出的图（要上报）
+  // 【2026-11-24】按表面隔离对话映射：chat 保持原 webConvKey（100% 兼容历史映射），
+  // work 使用 `${webConvKey}:work`，防止用户在同一对话内切 chat↔work 时拿旧表面的 conversation_id 撞 422。
+  const effectiveConvKey = webConvKey ? (webMode === 'work' ? `${webConvKey}:work` : webConvKey) : '';
+  const saveConvLeaf = async (w) => {
+    if (!effectiveConvKey || !w || !w.conversationId) return;
+    let leaf = w.leafId || '';
+    if (!leaf) {
+      try {
+        // 【2026-11-06】带上本轮用的号：不钉号就会用另一个号的 token 读对话 → 404 无权访问
+        leaf = await getConversationLeaf(w.conversationId, '', w.cookieName || '');
+      } catch (e) {
+        log(`   ⚠️ 取叶子节点失败（下轮续接前会再补查）：${String(e.message).slice(0, 80)}`);
+      }
+    }
+    rememberConv(effectiveConvKey, w.conversationId, leaf, w.cookieName, webMode);
+  };
   const generateOne = async () => {
     // ① 网页管线（只有非 codex-* 模型才走）
     if (WEB.enabled && !isCodexModel) {
-      const saved = lookupConv(webConvKey);
+      let saved = lookupConv(effectiveConvKey);
+      // 补救：上次如果没取到叶子节点，发送前补查一次；还是空就当新对话，绝不把已有 conversation_id + client-created-root 发出去
+      if (saved && saved.conversationId && !saved.parentMessageId) {
+        try {
+          const recoveredLeaf = await getConversationLeaf(saved.conversationId, '', saved.cookieName || '');
+          if (recoveredLeaf) {
+            saved = { ...saved, parentMessageId: recoveredLeaf };
+            rememberConv(effectiveConvKey, saved.conversationId, recoveredLeaf, saved.cookieName, webMode);
+          } else {
+            saved = null;
+          }
+        } catch {
+          saved = null;
+        }
+      }
       // 【2026-11-06】上游风控（422/403）不再直接降级：原生端点永远只出 1 张 PNG，
       // 一降级多图/GIF 功能就等于没了（实测 03:11:38 站内要 4 张 → 422 → 降级 → 只回 1 张）。
       // 这里等一会儿换号再试一次；两次都失败才降级。
@@ -1049,7 +1085,7 @@ const server = http.createServer(async (req, res) => {
         try {
           if (saved) {
             log(`   🔗 续接对话 conv=${String(saved.conversationId).slice(0, 8)}`
-              + ` parent=${String(saved.parentMessageId).slice(0, 8)} key=${webConvKey.slice(-12)}`);
+              + ` parent=${String(saved.parentMessageId).slice(0, 8)} key=${effectiveConvKey.slice(-16)}`);
           }
           w = await generateViaWeb({
             prompt: effPrompt,
@@ -1068,21 +1104,15 @@ const server = http.createServer(async (req, res) => {
           // 【2026-11-24】内容安全/政策拒画（e.refusal）、代码 bug、新建限流绝不当成"续接失败"重开新对话！
           if (!saved || e.refusal || e.webBug || e.convQuota) throw e;
           log(`   ↩️ 续接失败（${String(e.message).slice(0, 100)}）→ 丢掉记录，改新建对话重试`);
-          forgetConv(webConvKey);
+          forgetConv(effectiveConvKey);
           w = await generateViaWeb({ prompt: effPrompt, refDataUrls, mode: webMode, model: webModel, effort: webEffort, gifSpeed, n });
         }
+        if (w && w.textOnly) {
+          await saveConvLeaf(w);
+          return w;
+        }
         if (w && w.b64) {
-          // 记下这一轮的叶子节点，下一轮 parent_message_id 用它
-          if (webConvKey && w.conversationId) {
-            try {
-              // 【2026-11-06】带上本轮用的号：不钉号就会用另一个号的 token 读对话 → 404 无权访问
-              const leaf = await getConversationLeaf(w.conversationId, '', w.cookieName || '');
-              rememberConv(webConvKey, w.conversationId, leaf, w.cookieName);
-            } catch (e) {
-              rememberConv(webConvKey, w.conversationId, '', w.cookieName);
-              log(`   ⚠️ 取叶子节点失败（下轮会当新对话）：${String(e.message).slice(0, 80)}`);
-            }
-          }
+          await saveConvLeaf(w);
           return w;
         }
       } catch (e) {
@@ -1111,15 +1141,12 @@ const server = http.createServer(async (req, res) => {
           await new Promise((r) => setTimeout(r, retryDelay));
           try {
             const w2 = await generateViaWeb({ prompt: effPrompt, refDataUrls, mode: webMode, model: webModel, effort: webEffort, gifSpeed, n });
+            if (w2 && w2.textOnly) {
+              await saveConvLeaf(w2);
+              return w2;
+            }
             if (w2 && w2.b64) {
-              if (webConvKey && w2.conversationId) {
-                try {
-                  const leaf = await getConversationLeaf(w2.conversationId, '', w2.cookieName || '');
-                  rememberConv(webConvKey, w2.conversationId, leaf, w2.cookieName);
-                } catch {
-                  rememberConv(webConvKey, w2.conversationId, '', w2.cookieName);
-                }
-              }
+              await saveConvLeaf(w2);
               log(`   ✅ 换号重试成功（网页管线保住了，${(w2.assets || [1]).length} 张）`);
               return w2;
             }
@@ -1159,8 +1186,21 @@ const server = http.createServer(async (req, res) => {
 
   try {
     const data = [];
+    let usedWebModel = '';
     for (let i = 0; i < n; i++) {
       const r = await generateOne();
+      if (r && r.model) usedWebModel = r.model;
+      // 【2026-11-24】网页管线纯文本回复（如模型反问确认细节/纯文字回答）：直接透传给调用方留在对话流里
+      if (r && r.textOnly) {
+        log(`   💬 纯文本回复 ${Math.round((r.elapsed || 0) * 1000)}ms：${String(r.text || '').slice(0, 80)}`);
+        return json(res, 200, {
+          created: Math.floor(Date.now() / 1000),
+          data: [],
+          text_reply: r.text || '',
+          reply_kind: 'text',
+          ...(usedWebModel ? { web_model: usedWebModel } : {}),
+        });
+      }
       // 【2026-11-06】② 多图返回：网页管线一次可能出多张（上游结构 = 一张一条 tool 消息），
       // 每个 asset 都是一个独立的 data 项；老路径没有 assets 字段时退回单张。
       const list = Array.isArray(r.assets) && r.assets.length
@@ -1186,6 +1226,7 @@ const server = http.createServer(async (req, res) => {
     return json(res, 200, {
       created: Math.floor(Date.now() / 1000),
       data,
+      ...(usedWebModel ? { web_model: usedWebModel } : {}),
       ...(degradedReason ? { degraded: true, degraded_reason: degradedReason } : {}),
     });
   } catch (e) {
@@ -1226,6 +1267,10 @@ const server = http.createServer(async (req, res) => {
     });
   }
 });
+
+// 【2026-11-24】对齐 new-api(Go) 90s 连接池，避免 Node 默认 5s keepAliveTimeout 造成复用连接竞态断连
+server.keepAliveTimeout = 65000;
+server.headersTimeout = 66000;
 
 server.listen(CFG.port, () => {
   log(`imagegen-shim 已启动  http://0.0.0.0:${CFG.port}`);

@@ -15,6 +15,7 @@
  * ============================================================================
  */
 import http from 'node:http';
+import https from 'node:https';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
@@ -119,10 +120,10 @@ const CFG = {
    *                   但慢、且会被对话模型拒绝。留着做对照和一键回滚。
    */
   generatePath: (process.env.GENERATE_PATH || 'native').toLowerCase() === 'responses' ? 'responses' : 'native',
-  // 原生路用的**图像模型名**（老路的 relayModel 是对话模型，两者不是一回事）
+  // 原生路用的**图像模型名**（网页优先固定 gpt-image-2，Codex 原生支持指定 2.6-flare / 2.6-sunburst / 2）
   imageModel: process.env.IMAGE_MODEL || 'gpt-image-2',
-  // 可选的生图模型：gpt-image-2 = 网页管线优先；codex-gpt-image-2 = 只走原生
-  imageModelChoices: ['gpt-image-2', 'codex-gpt-image-2', 'gpt-image-2.6-flare', 'codex-gpt-image-2.6-flare'],
+  // 可选的生图模型：gpt-image-2* = 网页管线优先；codex-gpt-image-* = 只走订阅原生
+  imageModelChoices: ['gpt-image-2.6-flare', 'gpt-image-2.6-sunburst', 'codex-gpt-image-2.6-flare', 'codex-gpt-image-2.6-sunburst', 'gpt-image-2', 'codex-gpt-image-2'],
   // 原生路的硬上限：慢图（4K/复杂构图）不该被 300s 掐掉；
   // 上游空闲检测由网关（imagegen-shim）负责，这里只兜底
   nativeWallMs: Number(process.env.NATIVE_WALL_MS || 900000),
@@ -304,8 +305,8 @@ async function listConversations(user) {
       const c = JSON.parse(await fsp.readFile(path.join(dir, n), 'utf8'));
       out.push({
         id: c.id, title: c.title, createdAt: c.createdAt, updatedAt: c.updatedAt,
-        count: c.messages.filter((m) => m.role === 'assistant').length,
-        cover: c.messages.flatMap((m) => m.images || []).slice(-1)[0]?.url || null,
+        count: (c.messages || []).reduce((sum, m) => sum + (Array.isArray(m.images) ? m.images.length : 0), 0),
+        cover: (c.messages || []).flatMap((m) => m.images || []).slice(-1)[0]?.url || null,
       });
     } catch {}
   }
@@ -454,40 +455,159 @@ function stageOf(event) {
   }
 }
 
-// ---------------------------------------------------------------- 比例词表
+// ---------------------------------------------------------------- 长超时 HTTP & Multipart（零依赖）
 /**
- * ⚠️ 这张表是把网关（imagegen-shim）的做法原样搬过来的，别再改回中文/像素数。
- *
- * 官方对图像模型下发的"画幅"本来就是 **Label + Size 成对**的英文词表，
- * 所以这里只用英文 `en` 当锚点，`name` 只是给人看的记号。
- *
- * 【为什么必须去掉像素数】旧版写的是
- *   「请生成一张画布比例与参考图1 完全一致的图片（参考图1 是 1672×941，宽高比 1.777）」
- * 实测这会把模型引向"先造一张 1672×941 的画布、再把内容贴进去"，
- * 产出上下边缘同色的伪影；而且 1672 和 941 是互质数，比例根本约不掉，模型只能瞎猜。
- * 现在只说 "widescreen landscape (16:9)"，模型按原生比例出图。
+ * 【2026-11-24】Node 内置 fetch (undici) 默认 headersTimeout 固定 300s：
+ * 即使外层把 nativeWallMs 设为 900s，慢图/长思考超过 300s 仍会被 undici 直接掐成 TypeError: fetch failed。
+ * 这里改用内置 node:http/https，彻底解除 300s 隐形上限，并支持 AbortSignal 立即断开上游。
  */
-const RATIO_TABLE = [
-  { v: 1, name: '1:1', en: 'square' },
-  { v: 4 / 3, name: '4:3', en: 'landscape' },
-  { v: 3 / 2, name: '3:2', en: 'standard landscape' },
-  { v: 16 / 9, name: '16:9', en: 'widescreen landscape' },
-  { v: 3, name: '3:1', en: 'ultra-wide landscape' },
-  { v: 3 / 4, name: '3:4', en: 'portrait' },
-  { v: 2 / 3, name: '2:3', en: 'standard portrait' },
-  { v: 9 / 16, name: '9:16', en: 'vertical portrait' },
-];
-
-/** 把实际宽高比匹配到词表里最近的一项（5% 容差），匹配不到返回 null */
-function ratioMatch(w, h) {
-  const r = w / h;
-  let best = null;
-  let bestErr = 0.05;
-  for (const row of RATIO_TABLE) {
-    const err = Math.abs(r - row.v) / row.v;
-    if (err < bestErr) { bestErr = err; best = row; }
+function buildMultipart(fields = [], files = []) {
+  const boundary = '----MsskWeb' + crypto.randomBytes(12).toString('hex');
+  const chunks = [];
+  for (const [name, value] of fields) {
+    if (value === undefined || value === null || value === '') continue;
+    chunks.push(Buffer.from(
+      `--${boundary}\r\nContent-Disposition: form-data; name="${name}"\r\n\r\n${String(value)}\r\n`,
+      'utf8',
+    ));
   }
-  return best;
+  for (const f of files) {
+    chunks.push(Buffer.from(
+      `--${boundary}\r\nContent-Disposition: form-data; name="${f.name}"; filename="${f.filename}"\r\nContent-Type: ${f.mime}\r\n\r\n`,
+      'utf8',
+    ));
+    chunks.push(f.bytes);
+    chunks.push(Buffer.from('\r\n', 'utf8'));
+  }
+  chunks.push(Buffer.from(`--${boundary}--\r\n`, 'utf8'));
+  return { contentType: `multipart/form-data; boundary=${boundary}`, body: Buffer.concat(chunks) };
+}
+
+function httpRequestLong(urlStr, { method = 'POST', headers = {}, body = null, signal = null, timeoutMs = 900000 } = {}) {
+  return new Promise((resolve, reject) => {
+    const u = new URL(urlStr);
+    const mod = u.protocol === 'https:' ? https : http;
+    const bodyBuf = body == null ? null : (Buffer.isBuffer(body) ? body : Buffer.from(String(body), 'utf8'));
+    const reqHeaders = { ...headers };
+    if (bodyBuf) reqHeaders['Content-Length'] = String(bodyBuf.length);
+
+    let settled = false;
+    const done = (fn, arg) => {
+      if (settled) return;
+      settled = true;
+      if (signal) signal.removeEventListener('abort', onAbort);
+      fn(arg);
+    };
+
+    const req = mod.request({
+      protocol: u.protocol,
+      hostname: u.hostname,
+      port: u.port || (u.protocol === 'https:' ? 443 : 80),
+      path: u.pathname + u.search,
+      method,
+      headers: reqHeaders,
+    }, (res) => {
+      const bufs = [];
+      res.on('data', (c) => bufs.push(c));
+      res.on('end', () => {
+        const txt = Buffer.concat(bufs).toString('utf8');
+        const status = res.statusCode || 0;
+        done(resolve, { ok: status >= 200 && status < 300, status, text: async () => txt });
+      });
+      res.on('error', (err) => done(reject, err));
+    });
+
+    const onAbort = () => {
+      const err = Object.assign(new Error('This operation was aborted'), { name: 'AbortError' });
+      req.destroy(err);
+      done(reject, err);
+    };
+    if (signal) {
+      if (signal.aborted) return onAbort();
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+    if (timeoutMs > 0) {
+      req.setTimeout(timeoutMs, () => {
+        const err = Object.assign(new Error(`upstream timeout after ${Math.round(timeoutMs / 1000)}s`), { name: 'AbortError' });
+        req.destroy(err);
+        done(reject, err);
+      });
+    }
+    req.on('error', (err) => done(reject, err));
+    if (bodyBuf) req.write(bodyBuf);
+    req.end();
+  });
+}
+
+// ---------------------------------------------------------------- Codex 原生生图模型清单 & 网页通道健康缓存
+const CODEX_IMAGE_LABELS = {
+  'codex-gpt-image-2.6-flare': 'GPT-Image 2.6 Flare（推荐）',
+  'codex-gpt-image-2.6-sunburst': 'GPT-Image 2.6 Sunburst',
+  'codex-gpt-image-2': 'GPT-Image 2（自动升级）',
+};
+const CODEX_IMAGE_FALLBACK = ['codex-gpt-image-2.6-flare', 'codex-gpt-image-2.6-sunburst', 'codex-gpt-image-2'];
+let codexImageModelsCache = { at: 0, list: CODEX_IMAGE_FALLBACK };
+
+async function listCodexImageModels() {
+  if (Date.now() - codexImageModelsCache.at < 10 * 60 * 1000) return codexImageModelsCache.list;
+  try {
+    const r = await fetch(CFG.shimBase + '/v1/models', { signal: AbortSignal.timeout(5000) });
+    if (r.ok) {
+      const j = await r.json();
+      const ids = (j.data || []).map((x) => x.id).filter((id) => /^codex-gpt-image/i.test(id));
+      if (ids.length) {
+        // 优先把 2.6-flare 排第一
+        const order = (id) => (id === 'codex-gpt-image-2.6-flare' ? 0 : id === 'codex-gpt-image-2.6-sunburst' ? 1 : 2);
+        ids.sort((a, b) => order(a) - order(b));
+        codexImageModelsCache = { at: Date.now(), list: ids };
+        return ids;
+      }
+    }
+  } catch { /* 兜底 */ }
+  return codexImageModelsCache.list;
+}
+
+let webStatusCache = { at: 0, value: null };
+async function getWebStatusCached() {
+  if (webStatusCache.value && Date.now() - webStatusCache.at < 60_000) return webStatusCache.value;
+  try {
+    const r = await fetch(CFG.shimBase + '/health', { signal: AbortSignal.timeout(5000) });
+    const j = await r.json();
+    const w = (j && j.web) || {};
+    const accounts = Array.isArray(w.accounts) ? w.accounts : [];
+    const now = Date.now();
+    let minHours = null;
+    let earliestIso = null;
+    let expiredCount = 0;
+    for (const a of accounts) {
+      if (a.expired) expiredCount++;
+      if (a.expiresAt) {
+        const ms = Date.parse(a.expiresAt) - now;
+        const hrs = ms / 3600000;
+        if (minHours === null || hrs < minHours) {
+          minHours = hrs;
+          earliestIso = a.expiresAt;
+        }
+      }
+    }
+    const val = {
+      ok: true,
+      reachable: true,
+      enabled: w.enabled !== false,
+      expiredCount: expiredCount || (w.expired ? 1 : 0),
+      minExpiresInHours: minHours === null ? null : Math.round(minHours),
+      earliestExpiresAt: earliestIso,
+      poolTotal: Number(w.poolTotal || accounts.length || 0),
+      blockedCount: Number(w.blockedCount || 0),
+      breakerLeftS: Number(w.breakerLeftS || 0),
+    };
+    webStatusCache = { at: Date.now(), value: val };
+    return val;
+  } catch (e) {
+    const val = { ok: false, reachable: false, enabled: true, error: String(e.message || e).slice(0, 120) };
+    webStatusCache = { at: Date.now(), value: val };
+    return val;
+  }
 }
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -496,46 +616,21 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
  * 上游的"内容安全拒绝"不是 error 事件，而是一段普通文字。
  * 认出来就别重试了（同一提示词重试必然再被拒，白烧额度）。
  */
-const REFUSAL_RE = /内容安全|安全系统|safety system|image safety|flagged by the image|rejected by the image|couldn[’']t generate this image|unable to generate this image/i;
+const REFUSAL_RE = /内容安全|安全系统|内容政策|安全政策|safety system|image safety|flagged by the image|rejected by the image|couldn[’']t generate this image|unable to generate this image/i;
 const isRefusalText = (s) => !!s && REFUSAL_RE.test(String(s));
 
 // ---------------------------------------------------------------- SSE 上游解析
-async function streamGenerate({ conv, prompt, ratio, refSize, refs = [], model, effort, background = '', imageModel = '',
-  // 【2026-10-30】网页管线的三个上游参数。前端一直在发，但这里以前没有接收，
-  // 导致界面上的「聊天/工作」「推理档」「模型版本」三个开关全是装饰品。
+async function streamGenerate({ conv, prompt, refs = [], model, effort, imageModel = '',
+  pipeline = 'web', modelLabel = '', effortLabel = '',
   webMode = '', webModel = '', webEffort = '',
   res, user, outerAc = null }) {
-  // 比例（实测：请求参数控不了，只有写进提示词才有效）
-  //   ''     = 让模型自己定
-  //   'auto' = 画布宽高比自动适配参考图1（改图时最常用）
-  //   其它    = 指定比例
-  //
-  // ⚠️ 2026-10-15 改：以前这里是**中文**，而且把**像素数**写进了提示词
-  //    （"参考图1 是 1672×941，宽高比 1.777"）—— 那正是造出"上下边缘同色伪影"的写法。
-  //    现在与网关（imagegen-shim）完全对齐：只用官方英文比例名，**不出现任何像素数**。
-  //    这段是给上游图像模型看的内部指令，用户看不到，所以固定英文。
-  let ratioLabel = ratio;
-  const reqs = [];
-  if (ratio === 'auto') {
-    const dim = (refSize && refSize.w > 0 && refSize.h > 0) ? refSize : (refs[0] ? pngSize(refs[0].bytes) : null);
-    const hit = dim ? ratioMatch(dim.w, dim.h) : null;
-    ratioLabel = dim ? `适应原图 ${dim.w}×${dim.h}${hit ? `（≈${hit.name}）` : ''}` : '适应原图';
-    reqs.push(hit
-      ? `Aspect ratio: exactly match reference image 1 — ${hit.en} (${hit.name}). Frame the entire image natively at this ratio; no border, letterboxing, or padding`
-      : 'Aspect ratio: exactly match reference image 1. Frame the entire image natively at that ratio; no border, letterboxing, or padding');
-  } else if (ratio) {
-    const hit = RATIO_TABLE.find((r) => r.name === ratio);
-    reqs.push(`Aspect ratio: ${hit ? `${hit.en} (${hit.name})` : ratio}. Frame the entire image natively at this ratio; no border, letterboxing, or padding`);
-  }
-  if (background === 'transparent') {
-    // 透明底（实测 2026-10-15）：**把要求写进提示词就能出真透明 PNG**（alpha 占比 52.4%）。
-    // 而 background:transparent **作为参数**发给上游会被 400 拒掉，所以这里只折提示词、不传参。
-    reqs.push('transparent background (preserve the alpha channel)');
-  }
-  const effPrompt = reqs.length ? `Requirements: ${reqs.join('; ')}\n${prompt}` : prompt;
-  // 运维可见性：把折进提示词的英文要求打出来。出问题时一眼能看出"到底给模型发了什么"，
-  // 也方便核对"比例/透明底"这类只有写进提示词才生效的东西有没有真的带上。
-  if (reqs.length) log('折进提示词的要求：' + reqs.join('; '));
+  // 【2026-11-24】对齐官方 ChatGPT 网页端：完全原样透传用户输入，不再暗中在开头拼接
+  // "Requirements: Aspect ratio / transparent background"，避免和用户提示词里的画幅描述打架。
+  const effPrompt = prompt;
+  const isCodex = pipeline === 'codex' || /^codex-/i.test(imageModel || '');
+  const useImageModel = isCodex
+    ? (CFG.imageModelChoices.includes(imageModel) && /^codex-/i.test(imageModel) ? imageModel : 'codex-gpt-image-2.6-flare')
+    : (CFG.imageModelChoices.includes(imageModel) && !/^codex-/i.test(imageModel) ? imageModel : 'gpt-image-2');
 
   // 参考图先落盘（每轮都存，对话历史里能看见"当时喂了什么图"）
   const refRecords = [];
@@ -551,7 +646,7 @@ async function streamGenerate({ conv, prompt, ratio, refSize, refs = [], model, 
     log(`收到 ${refs.length} 张参考图，共 ${(refs.reduce((s, r) => s + r.bytes.length, 0) / 1024 / 1024).toFixed(2)}MB`);
   }
 
-  const userMsg = { role: 'user', text: prompt, ratio: ratioLabel, at: Date.now(), images: [], refs: refRecords };
+  const userMsg = { role: 'user', text: prompt, at: Date.now(), images: [], refs: refRecords };
   conv.messages.push(userMsg);
   if (conv.title === '新对话') conv.title = prompt.slice(0, 24) || (refRecords.length ? '参考图生成' : '新对话');
   await writeConversation(user, conv);
@@ -559,16 +654,7 @@ async function streamGenerate({ conv, prompt, ratio, refSize, refs = [], model, 
   const body = {
     model: model || CFG.relayModel,
     stream: true,
-    // ⚠️ 只发真正有效的东西（2026-10-15 复核过）：
-    //   · size 被忽略 —— 分辨率恒在 ~1.57MP 量级，比例**只能写进提示词**
-    //   · quality 被上游改写成 auto（low/medium/high 的分辨率/体积/耗时完全一样）
-    //   · background:transparent **作为参数**会被上游 400 拒掉；
-    //     但**把"透明底"写进提示词**就能出真透明 PNG（实测 alpha 占比 52.4%）
-    // 所以工具参数一个都不发，工具只声明"我要用 image_generation"。
     tools: [{ type: 'image_generation' }],
-    // 强制调用图像工具：这个站点的每一次请求都应该是"出图"。
-    // 不带这个字段时，是否出图由模型自己决定；带上之后语义明确，也避免模型先写一段文字再画。
-    // 实测（2026-09-21）：带 tool_choice 的裸请求与站点出图尺寸一致（1254×1254）。
     tool_choice: { type: 'image_generation' },
     input: buildInput(conv, { prompt: effPrompt, refDataUrls: refs.map((r) => r.dataUrl) }),
   };
@@ -581,25 +667,19 @@ async function streamGenerate({ conv, prompt, ratio, refSize, refs = [], model, 
     }
     try { res.write(`data: ${JSON.stringify(obj)}\n\n`); } catch { /* 没人看了 */ }
   };
-  send({ type: 'stage', stage: 'connecting', label: '正在提交请求' });
+  send({ type: 'stage', stage: 'submitting', label: refs.length ? '正在上传参考图并提交…' : '正在提交请求…' });
 
   const ac = outerAc || new AbortController();
-  let clientGone = false;      // 用户点了「停止」/关页面/刷新 → 只是"没人看直播了"
-  // 【2026-11-06】以前这里 clientGone 就直接 ac.abort()：刷新一下就把正在画的图杀掉，
-  // 违背"网页该有的行为"。现在断线只表示不再往这个 res 写，任务继续跑完并落库；
-  // 用户刷新回来能看到结果（前端靠 running 标记 + 轮询恢复）。
+  let clientGone = false;      // 断线只表示不再往这个 res 写，任务继续跑完并落库
   const onClose = () => { clientGone = true; };
   res.on('close', onClose);
-  // 原生路更慢的图（4K/复杂构图）不该被 300s 掐掉；老路保持原值
   const wallMs = CFG.generatePath === 'native' ? CFG.nativeWallMs : CFG.requestTimeoutMs;
-  const timer = setTimeout(() => ac.abort(), wallMs);
-  // 两条路都定时发"还活着"的心跳：
-  //   1) 原生路没有细粒度阶段事件，用户会以为卡死
-  //   2) 过 Cloudflare / 反代时，空闲超过 ~100s 会被掐断，心跳能保住连接
+  const timer = setTimeout(() => ac.abort('timeout'), wallMs);
+  // 定时发心跳：给用户实时反馈，同时防止 Cloudflare / 反代 100s 空闲掐断
   const ticker = setInterval(() => {
     if (res.writableEnded) return;
     try {
-      res.write(`data: ${JSON.stringify({ type: 'stage', stage: 'generating', label: `上游正在渲染（已用 ${((Date.now() - t0) / 1000).toFixed(0)}s）`, elapsed: (Date.now() - t0) / 1000 })}\n\n`);
+      res.write(`data: ${JSON.stringify({ type: 'stage', stage: 'generating', label: `正在等待模型响应（已用 ${((Date.now() - t0) / 1000).toFixed(0)}s）…`, elapsed: (Date.now() - t0) / 1000 })}\n\n`);
     } catch { /* 客户端走了就算了 */ }
   }, CFG.progressTickMs);
 
@@ -609,105 +689,105 @@ async function streamGenerate({ conv, prompt, ratio, refSize, refs = [], model, 
   let resultB64 = null;
   let resultMime = 'image/png';
   let degradedNote = '';
+  let usedUpstreamModel = '';
   let resultSprite = '';
   let resultAnim = null;
-  // 【2026-11-06】多图：上游 data[] 里的全部图片（原生路才有）
   let resultItems = [];
+  let textOnlyReply = '';
   let finalText = '';
-  let failed = false;   // 硬错误（HTTP 非 200 / 流内 error）：错误事件已经发出去了，不再重试
+  let failed = false;
   const attempts = Math.max(1, CFG.retryAttempts);
   try {
    for (let attempt = 1; attempt <= attempts; attempt += 1) {
-    // 每一轮都是**全新请求**：上一轮的残留必须清干净
-    all = ''; lastStage = ''; resultB64 = null; finalText = '';
+    all = ''; lastStage = ''; resultB64 = null; resultItems = []; textOnlyReply = ''; finalText = '';
     if (attempt > 1) {
-      log(`↻ 重试 ${attempt}/${attempts}（上一次 HTTP 200 但流里没有图）`);
-      send({ type: 'stage', stage: 'retrying', label: `上游这次没给图，正在重试 ${attempt}/${attempts}` });
+      log(`↻ 重试 ${attempt}/${attempts}（上一次 HTTP 200 但没有图片）`);
+      send({ type: 'stage', stage: 'retrying', label: `上游这次未返回内容，正在重试 ${attempt}/${attempts}…` });
       await sleep(CFG.retryDelayMs);
     }
     if (CFG.generatePath === 'native') {
-      // ───────────── 原生路：/v1/images/*（没有对话模型，不会"对话式拒绝"）─────────────
       const nativeUrl = refs.length
         ? `${CFG.relayBase}/v1/images/edits`
         : `${CFG.relayBase}/v1/images/generations`;
-      // ⚠️ 这里只是"把请求发出去"，还没开始画 → stage 必须是 connecting（第 1 格「提交」），
-      //    不能写 drawing，否则进度条会跳到「绘制」而文字还停在「正在提交」。
-      send({ type: 'stage', stage: 'connecting', label: refs.length ? '正在上传参考图并提交' : '正在提交生成请求' });
-      // 原生端点要等到出图才回响应头，中途没有任何事件；
-      // 所以 0.8 秒后补一个「已提交，等待上游出图」，让进度条从「提交」走到「理解」而不是干等。
+      send({ type: 'stage', stage: 'submitting', label: refs.length ? '正在上传参考图…' : '正在提交请求…' });
       const waitStageTimer = setTimeout(() => {
-        send({ type: 'stage', stage: 'connected', label: '已提交，等待上游出图' });
+        send({ type: 'stage', stage: 'generating', label: isCodex ? '已提交至 Codex 原生通道，等待出图…' : '已提交，等待模型响应…' });
       }, 800);
       let resp;
-      // 【2026-10-27】对话续接钥匙：同一个本地对话 → 同一个上游对话。
-      // 用「用户 hash + 本地对话 id」，不含明文 token，也不怕别人猜到。
+      // 【2026-10-27】对话续接钥匙：同一个本地对话 → 同一个上游对话（仅网页管线使用，Codex 原生无多轮记忆）。
       const webConvKey = crypto.createHash('sha256').update(String(user || '')).digest('hex').slice(0, 12)
         + ':' + conv.id;
       if (refs.length) {
-        // edits 用 multipart：字段名 image（可重复，顺序即"参考图1、参考图2…"）
-        const fd = new FormData();
-        fd.append('model', imageModel || CFG.imageModel);
-        fd.append('prompt', effPrompt);
-        fd.append('web_conv_key', webConvKey);
-        // 网页管线三参数：multipart 会被 new-api 原样透传
-        if (webMode) fd.append('web_mode', webMode);
-        if (webModel) fd.append('web_model', webModel);
-        if (webEffort) fd.append('web_effort', webEffort);
-        if (background === 'transparent') fd.append('background', 'transparent');  // 真参数，原生端点认
-        for (const rf of refs) {
-          const mime = rf.ext === 'jpg' || rf.ext === 'jpeg' ? 'image/jpeg'
-            : rf.ext === 'webp' ? 'image/webp' : 'image/png';
-          fd.append('image', new Blob([rf.bytes], { type: mime }), `ref.${rf.ext}`);
+        const fields = [
+          ['model', useImageModel],
+          ['prompt', effPrompt],
+        ];
+        if (!isCodex) {
+          fields.push(['web_conv_key', webConvKey]);
+          if (webMode) fields.push(['web_mode', webMode]);
+          if (webModel) fields.push(['web_model', webModel]);
+          if (webEffort) fields.push(['web_effort', webEffort]);
         }
-        resp = await fetch(nativeUrl, {
+        const files = refs.map((rf, idx) => ({
+          name: 'image',
+          filename: `ref${idx + 1}.${rf.ext}`,
+          mime: rf.ext === 'jpg' || rf.ext === 'jpeg' ? 'image/jpeg'
+            : rf.ext === 'webp' ? 'image/webp' : 'image/png',
+          bytes: rf.bytes,
+        }));
+        const mp = buildMultipart(fields, files);
+        resp = await httpRequestLong(nativeUrl, {
           method: 'POST',
-          headers: { Authorization: `Bearer ${CFG.relayToken}` },
-          body: fd,
+          headers: { Authorization: `Bearer ${CFG.relayToken}`, 'Content-Type': mp.contentType },
+          body: mp.body,
           signal: ac.signal,
+          timeoutMs: wallMs,
         });
       } else {
-        resp = await fetch(nativeUrl, {
+        const payload = {
+          model: useImageModel,
+          prompt: effPrompt,
+          n: 1,
+        };
+        if (!isCodex) {
+          // ⚠️ new-api 的 ImageRequest 是强类型结构体，JSON 未知顶层字段会被丢弃，
+          //    style 是 json.RawMessage，能原样透传到 shim。
+          payload.style = {
+            mssk_conv: webConvKey,
+            ...(webMode ? { mssk_mode: webMode } : {}),
+            ...(webModel ? { mssk_model: webModel } : {}),
+            ...(webEffort ? { mssk_effort: webEffort } : {}),
+          };
+        }
+        resp = await httpRequestLong(nativeUrl, {
           method: 'POST',
           headers: { Authorization: `Bearer ${CFG.relayToken}`, 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            model: imageModel || CFG.imageModel,
-            prompt: effPrompt,
-            n: 1,
-            // ⚠️ 不能直接加顶层 web_conv_key：new-api 的 ImageRequest 是强类型结构体，
-            //    JSON 请求里的未知顶层字段会被丢弃（multipart 才原样透传）。
-            //    style 是 json.RawMessage，能活着到 shim。
-            style: {
-              mssk_conv: webConvKey,
-              ...(webMode ? { mssk_mode: webMode } : {}),
-              ...(webModel ? { mssk_model: webModel } : {}),
-              ...(webEffort ? { mssk_effort: webEffort } : {}),
-            },
-            ...(background === 'transparent' ? { background: 'transparent' } : {}),
-          }),
+          body: JSON.stringify(payload),
           signal: ac.signal,
+          timeoutMs: wallMs,
         });
       }
       const txt = await resp.text();
       clearTimeout(waitStageTimer);
       all = txt;
-      if (!resp.ok) {        let code = '', msg = '';
+      if (!resp.ok) {
+        let code = '', msg = '';
         try { const j = JSON.parse(txt); msg = j?.error?.message || ''; code = j?.error?.code || ''; } catch { /* 非 JSON */ }
         const stage = /判定阶段=([^，,]+)/.exec(msg)?.[1] || '';
         const cats = /类别=([^，,]+)/.exec(msg)?.[1] || '';
         const rid = /请求ID=([0-9a-fA-F-]{8,})/.exec(msg)?.[1] || '';
-        const isRefusal = /moderation_blocked/.test(code) || /内容安全|safety system/i.test(msg);
+        const isRefusal = /moderation_blocked/.test(code) || /内容安全|内容政策|安全政策|safety system/i.test(msg);
+        const cls = classifyError(txt + ' ' + msg, { pipeline: isCodex ? 'codex' : 'web' });
         const packet = {
           type: 'error',
-          // 面向用户：一句中文（按类型翻译，不含英文代号）
           message: isRefusal
-            ? humanizeModeration({ stage, categories: cats, requestId: rid })
+            ? humanizeModeration({ stage, categories: cats, requestId: rid, rawMessage: msg })
             : `中转站返回 HTTP ${resp.status}${translateUpstream(msg) ? `（${translateUpstream(msg)}）` : ''}`,
-          // 面向管理员：原始报错与代号原样保留，排查时照抄
           detail: [
             msg ? `上游原话：${msg}` : '',
-            `code=${code || '-'} moderation_stage=${stage || '-'} categories=${cats || '-'} request_id=${rid || '-'}`,
+            `code=${code || '-'} pipeline=${isCodex ? 'codex' : 'web'}${stage ? ` stage=${stage}` : ''}${cats ? ` categories=${cats}` : ''}${rid ? ` request_id=${rid}` : ''}`,
           ].filter(Boolean).join('\n'),
-          ...classifyError(txt + ' ' + msg),
+          ...cls,
         };
         if (isRefusal) {
           packet.code = 'content_safety';
@@ -722,13 +802,19 @@ async function streamGenerate({ conv, prompt, ratio, refSize, refs = [], model, 
       }
       let parsed = null;
       try { parsed = JSON.parse(txt); } catch { /* 非 JSON：下面按"没有图"处理 */ }
-      // 【2026-11-06】上游降级出图（codex 端点/老路）会带 degraded:true —— 必须让人看得见，
-      // 否则用户以为拿到的是网页管线的 GIF，其实是静态 PNG。
+      if (parsed && parsed.web_model) usedUpstreamModel = String(parsed.web_model);
       if (parsed && parsed.degraded) {
-        degradedNote = String(parsed.degraded_reason || '网页管线失败，走了备用通道');
-        log(`⚠️ 本次图片来自备用通道（${degradedNote}）—— 不是网页管线出的图`);
+        degradedNote = String(parsed.degraded_reason || '网页管线不可用，已自动切备用通道');
+        log(`⚠️ 本次图片来自备用通道（${degradedNote}）`);
       }
-      // 【2026-11-06】多图：上游一次可能返回多张（data[] 每项一张），全部收下
+      // 【2026-11-24】网页管线纯文本回复（如模型反问确认比例/需求或直接文字回答）：
+      // 不重试、不撤回用户消息，直接作为助手文字气泡留在对话流里（和官方 ChatGPT 网页端一致）。
+      if (parsed && typeof parsed.text_reply === 'string' && parsed.text_reply.trim()
+          && (!Array.isArray(parsed.data) || !parsed.data.some((x) => x && x.b64_json))) {
+        textOnlyReply = parsed.text_reply.trim();
+        log(`💬 网页管线纯文本回复 用时 ${((Date.now() - t0) / 1000).toFixed(1)}s：${textOnlyReply.slice(0, 120)}`);
+        break;
+      }
       if (Array.isArray(parsed?.data)) {
         const items = parsed.data.filter((x) => x && x.b64_json);
         if (items.length > 1) log(`上游本次返回 ${items.length} 张（多图）`);
@@ -749,7 +835,6 @@ async function streamGenerate({ conv, prompt, ratio, refSize, refs = [], model, 
         log(`✅ images接口(/v1/images/*) 出图 ${resultItems.length || 1} 张 ${(resultB64.length / 1024 / 1.37).toFixed(0)}KB 用时 ${((Date.now() - t0) / 1000).toFixed(1)}s`);
         break;
       }
-      // 200 但没有图：按老路同样的策略重试（上游有成簇的瞬时失败）
       finalText = txt.slice(0, 400);
       if (attempt < attempts) { log(`⚠️ images接口第 ${attempt} 次没有图片，准备重试`); continue; }
       break;
@@ -815,11 +900,20 @@ async function streamGenerate({ conv, prompt, ratio, refSize, refs = [], model, 
    }
   } catch (e) {
     const aborted = e.name === 'AbortError';
-    // 区分三种中止：用户主动停 / 超时 / 真失败 —— 日志里要能一眼看出来
-    log(clientGone ? '用户中止（客户端断开，已同时断掉上游）' : aborted ? '请求超时中止' : '请求失败', e.name, e.message);
-    if (!clientGone) send({ type: 'error', message: aborted ? '已取消或超时' : `请求失败：${e.message}` });
-    // 只有"没人看直播"才提示继续收尾；用户点停止时不该说这句（那条已经撤回了）
-    if (clientGone && !aborted) log('客户端已断开，但任务照常收尾（结果会落库）');
+    const userStopped = !!(outerAc && outerAc.signal && outerAc.signal.reason === 'user_stop');
+    const isTimeout = aborted && !userStopped;
+    log(userStopped ? '用户点击停止，已中止上游请求' : isTimeout ? '请求超时中止' : '请求失败', e.name, e.message);
+    if (!clientGone) {
+      const cls = isTimeout
+        ? { code: 'network_error', hint: '生成耗时超过上限，已自动中止。可以直接点「重试」。' }
+        : classifyError(e.message || '', { pipeline: isCodex ? 'codex' : 'web' });
+      send({
+        type: 'error',
+        message: userStopped ? '已停止' : isTimeout ? '请求超时中止' : `请求失败：${e.message}`,
+        detail: e.message || '',
+        ...cls,
+      });
+    }
     conv.messages.pop();
     await writeConversation(user, conv);
     return;
@@ -829,29 +923,46 @@ async function streamGenerate({ conv, prompt, ratio, refSize, refs = [], model, 
     res.off('close', onClose);
   }
 
+  // 【2026-11-24】网页管线纯文本回复（Point 8 进阶方案）：直接落为助手文字消息，不撤回用户消息，方便同对话继续追答
+  if (!failed && !resultB64 && textOnlyReply) {
+    const assistantMsg = {
+      role: 'assistant',
+      text: textOnlyReply,
+      at: Date.now(),
+      images: [],
+      meta: {
+        elapsed: (Date.now() - t0) / 1000,
+        pipeline: 'web',
+        mode: webMode || 'chat',
+        model: usedUpstreamModel || webModel || modelLabel || 'gpt-image-2',
+        modelLabel: modelLabel || '',
+        effort: effortLabel || webEffort || '',
+        textOnly: true,
+      },
+    };
+    conv.messages.push(assistantMsg);
+    await writeConversation(user, conv);
+    log(`请求结束（纯文本回复）`, ((Date.now() - t0) / 1000).toFixed(1) + 's');
+    send({ type: 'done', message: assistantMsg, elapsed: (Date.now() - t0) / 1000, title: conv.title, textOnly: true });
+    return;
+  }
+
   if (!failed && !resultB64) {
     const m = [...all.matchAll(/"result"\s*:\s*"([A-Za-z0-9+/=]{2000,})"/g)].map((x) => x[1]).sort((a, b) => b.length - a.length)[0];
     resultB64 = m || null;
   }
   if (failed || !resultB64) {
     if (!failed) {
-      // ⚠️ 【这里以前在吞原因】旧代码只从流里抠 `"message"` 字段 ——
-      //    但图片被安全系统拒绝时上游**根本不发 message**，而是用一段普通文字回绝
-      //    （"I couldn't generate this image because the request was flagged by the
-      //      image safety system for sexualized content. …"）。
-      //    结果那句真正的原因被丢掉，用户只看到一句"上游没有返回图片数据"。
-      //    现在把流里的模型文字（finalText）当第一候选，再退回到 message。
       const errMsg = /"message"\s*:\s*"([^"]+)"/.exec(all)?.[1];
       const errDetail = /"detail"\s*:\s*"([^"]+)"/.exec(all)?.[1];
       const reason = (finalText && finalText.trim()) || errMsg || errDetail || '';
       log(`❌ 没有图片数据 bytes=${all.length} 上游原话：${reason.slice(0, 200) || '(空)'}`);
-      // 上游有时回英文原话 → 给一句中文摘要放在最前面（英文原文仍在 detail / 日志里）
       const zh = translateUpstream(reason);
       send({
         type: 'error',
         message: zh ? `${zh}${reason ? `｜上游原话：${reason.slice(0, 160)}` : ''}` : (reason || '上游没有返回图片数据'),
         detail: all.slice(0, 400),
-        ...classifyError(reason || ''),
+        ...classifyError(reason || '', { pipeline: isCodex ? 'codex' : 'web' }),
       });
     }
     conv.messages.pop();
@@ -931,12 +1042,12 @@ async function streamGenerate({ conv, prompt, ratio, refSize, refs = [], model, 
     at: Date.now(),
     images: savedImages,
     meta: {
-      ratio: ratioLabel, elapsed: (Date.now() - t0) / 1000,
-      // 【2026-11-03】标签以前写的是 model || CFG.relayModel —— 而 model 是界面的显示名（"GPT-6"），
-      // 后端用 relay 的对话模型表校验不过就兜底成 gpt-5.6-sol，等于**永远显示假的**。
-      // 现在优先显示真正传给上游的 slug + 推理档。
-      model: webModel || model || CFG.relayModel,
-      effort: webEffort || effort || '(默认)',
+      elapsed: (Date.now() - t0) / 1000,
+      pipeline: isCodex ? 'codex' : 'web',
+      ...(isCodex ? {} : { mode: webMode || 'chat' }),
+      model: isCodex ? useImageModel : (usedUpstreamModel || webModel || modelLabel || 'gpt-image-2'),
+      modelLabel: isCodex ? (CODEX_IMAGE_LABELS[useImageModel] || useImageModel) : (modelLabel || ''),
+      effort: isCodex ? '' : (effortLabel || webEffort || ''),
       ...(degradedNote ? { degraded: true, degradedReason: degradedNote } : {}),
     },
   };
@@ -971,7 +1082,7 @@ async function makeWebp(pngPath) {
 const MIME = {
   '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8',
   '.css': 'text/css; charset=utf-8', '.json': 'application/json; charset=utf-8',
-  '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.svg': 'image/svg+xml',
+  '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp', '.svg': 'image/svg+xml',
   '.ico': 'image/x-icon', '.woff2': 'font/woff2',
 };
 async function serveStatic(res, rel) {
@@ -1045,36 +1156,36 @@ async function handleRequest(req, res) {
         inFlight: inFlight.size, maxConcurrent: CFG.maxConcurrent,
       });
     }
-    // 模型 + 推理档位（给前端下拉框用）
+    // 网页管线账号池 & 凭据健康摘要（缓存 60s，不含任何密钥/Cookie，用于顶部温和提醒）
+    if (p === '/api/web-status') {
+      return needAuth(async () => json(res, 200, await getWebStatusCached()))();
+    }
+    // 模型 + 思考档位（给前端下拉框用）
     if (p === '/api/models') {
       return needAuth(async () => {
-        // 【2026-10-16】按管线返回不同的可选模型：
-        //   pipeline=web   → 问 shim 要"网页模式可用模型"（/web/models，19 个 slug + 默认值）
-        //   pipeline=codex → 固定 codex-gpt-image-2
         const pipeline = String(url.searchParams.get('pipeline') || 'web');
-        // Codex 原生：推理模型/档位**和以前完全一样**（用 relay 的对话模型清单）。
-        // 生图模型由 imageModel 决定（codex-gpt-image-2），两件事互不影响。
+        // 【2026-11-24】Codex 原生直接展示真正生效的原生图像模型（不再展示无用的文本模型和假推理档）
         if (pipeline === 'codex') {
-          const list = await listModels();
-          const effortsByModel = {};
-          for (const m of list) effortsByModel[m] = effortsFor(m);
+          const list = await listCodexImageModels();
+          const labels = {};
+          for (const m of list) labels[m] = CODEX_IMAGE_LABELS[m] || m;
           return json(res, 200, {
             pipeline,
             models: list,
-            effortsByModel,
+            labels,
+            effortsByModel: {},
             presetMap: {},
-            efforts: effortsFor(CFG.relayModel),
-            default: { model: CFG.relayModel, effort: CFG.defaultEffort },
+            efforts: [],
+            default: { model: list[0] || 'codex-gpt-image-2.6-flare', effort: '' },
             mode: '',
           });
         }
         try {
           const mode = String(url.searchParams.get('mode') || 'chat');
-          const r = await fetch(CFG.shimBase + '/web/models?mode=' + encodeURIComponent(mode));
+          const r = await fetch(CFG.shimBase + '/web/models?mode=' + encodeURIComponent(mode), { signal: AbortSignal.timeout(8000) });
           const j = await r.json();
           const vs = j.versions || [];
           if (vs.length) {
-            // versions → { 模型名: [档位名...] } + presetMap（档位 → slug+effort）
             const models = vs.map((v) => v.name);
             const effortsByModel = {};
             const presetMap = {};
@@ -1084,27 +1195,31 @@ async function handleRequest(req, res) {
               for (const p2 of v.presets) presetMap[v.name][p2.title] = { slug: p2.slug, effort: p2.effort };
             }
             const defV = vs.find((v) => v.id === j.defaultVersion) || vs[0];
+            const defEfforts = effortsByModel[defV.name] || [];
+            const defEffort = defEfforts.includes('中') ? '中' : (defEfforts[0] || '');
             return json(res, 200, {
               pipeline,
               models,
               effortsByModel,
               presetMap,
-              efforts: effortsByModel[defV.name] || [],
-              default: { model: defV.name, effort: (effortsByModel[defV.name] || [])[0] || '' },
+              efforts: defEfforts,
+              default: { model: defV.name, effort: defEffort },
               mode: j.mode || 'chat',
             });
           }
         } catch (e) {
-          log('  拉网页模型列表失败，回退 relay 列表：', e.message);
+          log('  拉网页模型列表失败，回退兜底列表：', e.message);
         }
-        const models = await listModels();
-        const effortsByModel = {};
-        for (const m of models) effortsByModel[m] = effortsFor(m);
         json(res, 200, {
-          models,
-          effortsByModel,
-          efforts: effortsFor(CFG.relayModel),        // 兼容：默认模型的档位
-          default: { model: CFG.relayModel, effort: CFG.defaultEffort },
+          pipeline: 'web',
+          models: ['GPT-6.2', 'GPT-6'],
+          effortsByModel: { 'GPT-6.2': ['即时', '中', '高'], 'GPT-6': ['即时', '中', '高'] },
+          presetMap: {
+            'GPT-6.2': { 即时: { slug: 'gpt-6-2-instant', effort: '' }, 中: { slug: 'gpt-6-2-thinking', effort: 'standard' }, 高: { slug: 'gpt-6-2-thinking', effort: 'extended' } },
+            'GPT-6': { 即时: { slug: 'gpt-6-instant', effort: '' }, 中: { slug: 'gpt-6-thinking', effort: 'standard' }, 高: { slug: 'gpt-6-thinking', effort: 'extended' } },
+          },
+          efforts: ['即时', '中', '高'],
+          default: { model: 'GPT-6.2', effort: '中' },
           mode: 'chat',
         });
       })();
@@ -1157,7 +1272,7 @@ async function handleRequest(req, res) {
         const key = session.user + '/' + mStop[1];
         const job = jobs.get(key);
         if (!job) return json(res, 200, { ok: true, running: false });
-        try { job.ac.abort(); } catch { /* 已经结束 */ }
+        try { job.ac.abort('user_stop'); } catch { /* 已经结束 */ }
         log('用户点了停止，已中止这次生成', mStop[1]);
         return json(res, 200, { ok: true, running: false });
       })();
@@ -1188,9 +1303,7 @@ async function handleRequest(req, res) {
         if (!effPrompt) return json(res, 400, { error: '提示词不能为空（也可以只传参考图）' });
         if (effPrompt.length > CFG.maxPromptChars) return json(res, 400, { error: `提示词太长（上限 ${CFG.maxPromptChars} 字）` });
 
-        // ⚠️ 准入检查必须放在任何 await 之前：
-        //    1) 被拒的请求不该再去问一次模型表（省一次上游调用）
-        //    2) await 会让并发挤压错位 —— 位子在等模型表期间已经被别人占/释放，限制就不准了
+        // ⚠️ 准入检查必须放在任何 await 之前
         const key = session.user + '/' + id;
         if (inFlight.has(key)) return json(res, 429, { error: '这个对话正在生成中，等它画完' });
         if (inFlight.size >= CFG.maxConcurrent) {
@@ -1201,17 +1314,23 @@ async function handleRequest(req, res) {
           return json(res, 429, { error: `发得太快了，${Math.ceil((CFG.minGapMs - (Date.now() - last)) / 1000)} 秒后再试` });
         }
 
-        // 模型和推理档位都要按白名单校验（上游会拒绝不支持的取值，别把 400 丢给用户）
-        const models = await listModels();
-        const model = models.includes(String(b.model || '')) ? String(b.model) : CFG.relayModel;
-        const effort = effortsFor(model).includes(String(b.effort || '')) ? String(b.effort) : '';
+        // 仅老路 responses 才需要校验 relay 对话模型；当前默认 /v1/images/* 直接跳过多余的 /v1/models 往返
+        let model = CFG.relayModel;
+        let effort = '';
+        if (CFG.generatePath === 'responses') {
+          const models = await listModels();
+          model = models.includes(String(b.model || '')) ? String(b.model) : CFG.relayModel;
+          effort = effortsFor(model).includes(String(b.effort || '')) ? String(b.effort) : '';
+        }
+
+        const pipeline = b.pipeline === 'codex' || /^codex-/i.test(String(b.imageModel || '')) ? 'codex' : 'web';
+        const rawImageModel = String(b.imageModel || '');
+        const imageModel = CFG.imageModelChoices.includes(rawImageModel) ? rawImageModel : '';
 
         lastStart.set(session.user, Date.now());
         inFlight.add(key);
-        // 【2026-11-06】job 的 AbortController 交给 streamGenerate 用：
-        // 只有「停止」按钮（/stop 接口）或超时才 abort；刷新/断线不再 abort。
         const jobAc = new AbortController();
-        jobs.set(key, { ac: jobAc, startedAt: Date.now(), prompt, stage: 'connecting', convId: id, user: session.user });
+        jobs.set(key, { ac: jobAc, startedAt: Date.now(), prompt, stage: 'submitting', convId: id, user: session.user });
         res.writeHead(200, {
           'Content-Type': 'text/event-stream; charset=utf-8',
           'Cache-Control': 'no-cache, no-transform',
@@ -1223,16 +1342,19 @@ async function handleRequest(req, res) {
           await streamGenerate({
             conv, prompt: effPrompt, refs, model, effort, res, user: session.user,
             outerAc: jobAc,
-            imageModel: CFG.imageModelChoices.includes(String(b.imageModel || '')) ? String(b.imageModel) : '',
-            // 网页管线的三个上游参数（白名单校验，别把任意字符串丢给上游）
+            pipeline,
+            imageModel,
+            modelLabel: String(b.modelLabel || b.model || '').slice(0, 64),
+            effortLabel: String(b.effortLabel || b.effort || '').slice(0, 24),
+            // 网页管线的三个上游参数（白名单校验 + 防 "undefined"/"auto"/"none" 触发 422）
             webMode: ['chat', 'work'].includes(String(b.web_mode || '')) ? String(b.web_mode) : '',
             webModel: /^[a-z0-9][a-z0-9._-]{0,63}$/i.test(String(b.web_model || '')) ? String(b.web_model) : '',
-            webEffort: /^[a-z]{0,24}$/i.test(String(b.web_effort || '')) ? String(b.web_effort) : '',
-            ratio: String(b.ratio || '').slice(0, 12),
-            // 透明底：前端传 true 或 'transparent' 都认；只折提示词、不传上游参数
-            background: (b.transparent === true || b.background === 'transparent') ? 'transparent' : '',
-            refSize: (b.refSize && Number(b.refSize.w) > 0 && Number(b.refSize.h) > 0)
-              ? { w: Math.round(Number(b.refSize.w)), h: Math.round(Number(b.refSize.h)) } : null,
+            webEffort: (() => {
+              const v = String(b.web_effort ?? '').trim();
+              if (!/^[a-z]{0,24}$/i.test(v)) return '';
+              if (/^(undefined|null|auto|none)$/i.test(v)) return '';
+              return v;
+            })(),
           });
         } finally {
           inFlight.delete(key);
@@ -1397,6 +1519,9 @@ async function listModelsForBanner() {
   try { return await listModels(); } catch { return []; }
 }
 void listModelsForBanner;
+
+server.keepAliveTimeout = 65000;
+server.headersTimeout = 66000;
 
 server.listen(CFG.port, '0.0.0.0', () => {
   log(`MSSK 生图站已启动  http://127.0.0.1:${CFG.port}`);

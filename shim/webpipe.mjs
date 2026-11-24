@@ -706,10 +706,11 @@ const REFUSAL_RE = /内容政策|安全政策|安全系统|使用政策|不符�
 
 /**
  * 【2026-11-23】从对话 JSON 提取「本轮新增的、面向用户的 assistant 正文」。
- * 严格排除：① 上一轮历史消息（create_time < sinceTs - 5）；② 工具调用/思考草稿（recipient !== 'all' 或非 text）。
+ * 严格排除：① 上一轮历史消息（create_time < sinceTs - 5）；
+ * ② 工具调用/思考草稿（recipient !== 'all'、非 text、或 analysis/commentary 通道）。
  */
 function extractAssistantReply(j, sinceTs = 0) {
-  if (!j || !j.mapping) return { text: '', ended: false };
+  if (!j || !j.mapping) return { text: '', ended: false, msgId: '' };
   const isFresh = (m) => {
     const ct = Number((m && m.create_time) || 0);
     return !sinceTs || !ct || ct >= sinceTs - 5;
@@ -718,6 +719,8 @@ function extractAssistantReply(j, sinceTs = 0) {
     if (!m || m.author?.role !== 'assistant') return '';
     const recip = String(m.recipient || 'all');
     if (recip && recip !== 'all') return '';
+    const ch = String(m.channel || '');
+    if (ch === 'analysis' || ch === 'commentary') return '';
     const ctype = String(m.content?.content_type || 'text');
     if (ctype !== 'text') return '';
     const parts = Array.isArray(m.content?.parts) ? m.content.parts : [];
@@ -729,10 +732,10 @@ function extractAssistantReply(j, sinceTs = 0) {
     const t = textOf(curMsg);
     const meta = curMsg.metadata || {};
     const ended = curMsg.end_turn === true || meta.is_complete === true;
-    if (t) return { text: t.slice(0, 300), ended };
+    if (t) return { text: t.slice(0, 2000), ended, msgId: String(curMsg.id || j.current_node || '') };
   }
   let latest = null;
-  for (const node of Object.values(j.mapping)) {
+  for (const [nodeId, node] of Object.entries(j.mapping)) {
     const m = node && node.message;
     if (!m || !isFresh(m)) continue;
     const t = textOf(m);
@@ -740,10 +743,15 @@ function extractAssistantReply(j, sinceTs = 0) {
     const ct = Number(m.create_time || 0);
     if (!latest || ct >= latest.ct) {
       const meta = m.metadata || {};
-      latest = { ct, text: t.slice(0, 300), ended: m.end_turn === true || meta.is_complete === true };
+      latest = {
+        ct,
+        text: t.slice(0, 2000),
+        ended: m.end_turn === true || meta.is_complete === true,
+        msgId: String(m.id || nodeId || ''),
+      };
     }
   }
-  return latest ? { text: latest.text, ended: latest.ended } : { text: '', ended: false };
+  return latest ? { text: latest.text, ended: latest.ended, msgId: latest.msgId } : { text: '', ended: false, msgId: '' };
 }
 
 /**
@@ -755,6 +763,21 @@ function detectEarlyRefusal(j, sinceTs = 0) {
   if (!rep.text) return '';
   const ended = rep.ended || turnCompleted(j);
   return ended && REFUSAL_RE.test(rep.text) ? rep.text : '';
+}
+
+/**
+ * 【2026-11-24】识别"本轮已彻底结束且助手只回了面向用户的纯文本"（如追问比例/需求确认/说明）。
+ * 必须同时满足：
+ *   ① 提取到本轮新增的面向用户正文（排除 analysis/commentary/tool）
+ *   ② 该消息自身 end_turn===true 或 metadata.is_complete===true
+ *   ③ 对话树叶子 current_node 正是这条消息（确保后台没有挂着 tool 节点在画图）
+ */
+function detectCompletedTextReply(j, sinceTs = 0) {
+  const rep = extractAssistantReply(j, sinceTs);
+  if (!rep.text || !rep.ended) return null;
+  const curId = j && j.current_node ? String(j.current_node) : '';
+  if (curId && rep.msgId && curId !== rep.msgId) return null;
+  return rep;
 }
 
 /**
@@ -1343,6 +1366,12 @@ async function generateViaWebInner({
   // 这里按 convId 轮询对话把图补捞回来，避免"误判失败 → 回退原生 → 又画一张"。
   let list = currentFresh();
   let earlyRefusal = !list.length ? detectEarlyRefusal(convJson, t0 / 1000) : '';
+  let stableTextReply = null;
+  let stableTextRounds = 0;
+  if (!list.length && !earlyRefusal) {
+    const initText = detectCompletedTextReply(convJson, t0 / 1000);
+    if (initText) { stableTextReply = initText; stableTextRounds = 1; }
+  }
   if (earlyRefusal) {
     log(`  🚫 提前收工：SSE 结束且本轮助手明确拒绝出图（不再白等 ${Math.round(CONV_RECOVER_MS / 1000)}s）：${earlyRefusal.slice(0, 120)}`);
   }
@@ -1368,6 +1397,8 @@ async function generateViaWebInner({
       if (list.length > prevCount) {
         prevCount = list.length;
         lastNewAt = Date.now();
+        stableTextReply = null;
+        stableTextRounds = 0;
         log(`  ➕ 又有新图：本轮累计 ${list.length} 张（${list.map((a) => sid(a.id)).join(', ')}）`);
       }
       const ended = turnCompleted(convJson);
@@ -1385,6 +1416,22 @@ async function generateViaWebInner({
           log(`  🚫 提前收工：本轮已结束且助手明确拒绝出图（等了 ${((Date.now() - t0) / 1000).toFixed(1)}s，不再白等 ${Math.round(CONV_RECOVER_MS / 1000)}s）：${earlyRefusal.slice(0, 120)}`);
           break;
         }
+        const tr = detectCompletedTextReply(convJson, t0 / 1000);
+        if (tr) {
+          if (stableTextReply && stableTextReply.msgId === tr.msgId && stableTextReply.text === tr.text) {
+            stableTextRounds++;
+          } else {
+            stableTextReply = tr;
+            stableTextRounds = 1;
+          }
+          if (stableTextRounds >= 2) {
+            log(`  💬 提前收工：本轮已结束且助手仅回复纯文本（等了 ${((Date.now() - t0) / 1000).toFixed(1)}s，不再白等 ${Math.round(CONV_RECOVER_MS / 1000)}s）：${tr.text.slice(0, 120)}`);
+            break;
+          }
+        } else {
+          stableTextReply = null;
+          stableTextRounds = 0;
+        }
       }
       if (list.length && Date.now() - lastNewAt >= DRAIN_QUIET_MS) {
         log(`  ✅ 收工：共 ${list.length} 张（静默 ${Math.round(DRAIN_QUIET_MS / 1000)}s 没有新图）`
@@ -1394,13 +1441,33 @@ async function generateViaWebInner({
     }
   }
 
+  // 【2026-11-24】非拒画的纯文本收尾回复（例如模型反问确认比例/细节、或普通文字回答）：
+  // 不当成故障降级原生，直接作为 textOnly 返回给调用方，并记录叶子节点方便同对话继续追答。
+  if (!list.length && !earlyRefusal && stableTextReply && stableTextReply.text && !REFUSAL_RE.test(stableTextReply.text)) {
+    const _usedCookie = currentAccount();
+    if (pool.current === _usedCookie) pool.current = '';
+    log(`💬 网页管线纯文本回复（无图）用时 ${((Date.now() - t0) / 1000).toFixed(1)}s`
+      + `${returnedConvId ? ` conv=${returnedConvId.slice(0, 8)}` : ''}：${stableTextReply.text.slice(0, 120)}`);
+    return {
+      textOnly: true,
+      text: stableTextReply.text,
+      b64: '',
+      assets: [],
+      elapsed: (Date.now() - t0) / 1000,
+      model: bodyModel,
+      conversationId: returnedConvId,
+      leafId: stableTextReply.msgId || (convJson && convJson.current_node) || '',
+      cookieName: _usedCookie,
+    };
+  }
+
   const noImageError = () => {
     // 没有图 → 优先取本轮对话 JSON 里真正的 assistant 正文（补全 thinking 模式 SSE 里捞不到的拒绝原话）
     const fromConv = earlyRefusal || extractAssistantReply(convJson, t0 / 1000).text;
     const fromSse = fromConv ? '' : [...text.matchAll(/"parts":\["((?:[^"\\]|\\.)*)"/g)]
       .map((m) => { try { return JSON.parse(`"${m[1]}"`); } catch { return ''; } })
-      .filter((s) => s && s.trim()).join(' ').slice(0, 300);
-    const said = (fromConv || fromSse || '').trim().slice(0, 300);
+      .filter((s) => s && s.trim()).join(' ').slice(0, 600);
+    const said = (fromConv || fromSse || '').trim().slice(0, 1000);
     const isRefusal = REFUSAL_RE.test(said);
     return Object.assign(new Error(said || '网页管线没有返回图片'), {
       upstream: true,
@@ -1505,7 +1572,10 @@ async function generateViaWebInner({
   return {
     b64: first.b64, mime: first.mime, spriteB64: first.spriteB64, animation: first.animation,
     assets, sha1: first.sha1, reqId: first.assetId,
-    elapsed: (Date.now() - t0) / 1000, model, conversationId: returnedConvId, cookieName: _usedCookie,
+    elapsed: (Date.now() - t0) / 1000, model: bodyModel,
+    conversationId: returnedConvId,
+    leafId: (convJson && convJson.current_node) || '',
+    cookieName: _usedCookie,
   };
 }
 
@@ -1566,14 +1636,19 @@ export async function probeWebCredentials() {
 /** 网页管线凭据状态（给 /health 用，别把 token 本身吐出去） */
 export function webCredentialStatus() {
   const now = Date.now();
+  const poolState = getCookiePoolState();
   const entries = [...tokenCache.entries()].map(([name, v]) => ({
     account: name, expiresAt: v && v.expires ? new Date(v.expires).toISOString() : null,
     expired: !!(v && v.expires && v.expires < now),
   }));
+  const blockedCount = Object.values(poolState.blocked || {}).filter((until) => until > now).length;
   return {
     expired: entries.some((e) => e.expired) || (lastExpiredAt && lastExpiredAt < now && !entries.length),
     lastExpiredAt: lastExpiredAt ? new Date(lastExpiredAt).toISOString() : null,
     accounts: entries,
+    poolTotal: (poolState.files || []).length,
+    blockedCount,
+    breakerLeftS: breakerLeftS(),
   };
 }
 
@@ -1617,7 +1692,7 @@ export const __test = {
   },
   // 并发隔离与拒绝早退自测用
   accountCtx, readCookie, getAccessToken, currentAccount, currentSurfaceMode, normalizeCookie, getWebDiag,
-  extractAssistantReply, detectEarlyRefusal, REFUSAL_RE, normalizeWebEffort,
+  extractAssistantReply, detectEarlyRefusal, detectCompletedTextReply, REFUSAL_RE, normalizeWebEffort,
   setPoolCurrent: (n) => { pool.current = n; },
   poolSnapshot: () => ({ current: pool.current, blocked: { ...pool.blocked } }),
 };

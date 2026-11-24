@@ -229,20 +229,38 @@ button { font-family: inherit; }
   border-radius: 12px; cursor: zoom-in; background: rgba(0, 0, 0, .25);
 }
 .img-tag {
-  position: absolute; top: 10px; right: 10px;
+  position: absolute; top: 8px; right: 8px;
   display: inline-flex; align-items: center; gap: 4px;
-  padding: 5px 11px; border-radius: 999px; cursor: pointer;
-  font-size: 11.5px; font-family: inherit; line-height: 1.4;
-  color: #fff; background: rgba(14, 7, 12, .72);
-  border: 1px solid rgba(255, 255, 255, .38);
-  backdrop-filter: blur(10px); transition: background .15s, border-color .15s, color .15s;
+  padding: 3px 9px; border-radius: 999px; cursor: pointer;
+  font-size: 11px; font-family: inherit; line-height: 1.4;
+  color: rgba(255, 255, 255, .86); background: rgba(14, 7, 12, .52);
+  border: 1px solid rgba(255, 255, 255, .20);
+  backdrop-filter: blur(8px); opacity: .62;
+  transition: opacity .15s, background .15s, border-color .15s, color .15s;
 }
-.img-tag:hover { background: rgba(255, 77, 141, .88); border-color: transparent; }
+.img-wrap:hover .img-tag, .img-tag:hover, .img-tag.on { opacity: 1; }
+.img-tag:hover { background: rgba(255, 77, 141, .82); border-color: transparent; color: #fff; }
 .img-tag.on {
   background: linear-gradient(135deg, var(--accent), var(--accent-2));
   border-color: transparent; color: #2a0716; font-weight: 700;
 }
 .card .caption { font-size: 13px; line-height: 1.6; color: var(--muted); margin-bottom: 10px; white-space: pre-wrap; }
+.card.text-only {
+  max-width: min(680px, 86%);
+  padding: 13px 16px;
+}
+.card.text-only .text-reply {
+  font-size: 14px; line-height: 1.7; color: var(--text);
+  white-space: pre-wrap; word-break: break-word;
+}
+.card.text-only .meta { margin-top: 8px; padding-top: 7px; border-top: 1px solid var(--border-soft); }
+.status-banner {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  padding: 8px 20px; font-size: 12px; color: #ffe0b2;
+  background: rgba(232, 163, 61, .14); border-bottom: 1px solid rgba(232, 163, 61, .32);
+}
+.status-banner[hidden] { display: none; }
+.status-banner .link { color: #ffd08a; white-space: nowrap; }
 .meta { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 10px; font-size: 11.5px; color: var(--muted); }
 .meta .spacer { flex: 1; }
 .act {
@@ -251,37 +269,18 @@ button { font-family: inherit; }
 }
 .act:hover { border-color: var(--accent); color: var(--accent); }
 
-/* 进度 */
-.progress { padding: 4px 2px 2px; }
+/* 进度（简洁单行态，对齐官方网页端） */
+.progress { padding: 12px 15px; min-width: 260px; }
 .progress-top { display: flex; align-items: center; gap: 10px; font-size: 13px; }
-.progress-label { font-weight: 600; }
+.progress-label { font-weight: 500; }
 .progress-elapsed { color: var(--muted); font-size: 12px; margin-left: auto; font-variant-numeric: tabular-nums; }
-.steps { display: flex; gap: 6px; margin-top: 12px; }
-.step {
-  flex: 1; height: 4px; border-radius: 999px; background: rgba(255, 255, 255, .12); overflow: hidden; position: relative;
-}
-.step.done { background: linear-gradient(90deg, var(--accent), var(--accent-2)); }
-.step.now::after {
-  content: ""; position: absolute; inset: 0;
-  background: linear-gradient(90deg, transparent, var(--accent), transparent);
-  animation: sweep 1.15s linear infinite;
-}
-@keyframes sweep { from { transform: translateX(-100%); } to { transform: translateX(100%); } }
-.step-names { display: flex; gap: 6px; margin-top: 7px; }
-.step-names span { flex: 1; font-size: 10.5px; color: var(--muted); text-align: center; }
-.step-names span.on { color: var(--accent); }
 .spinner {
-  width: 14px; height: 14px; border-radius: 50%;
+  width: 14px; height: 14px; border-radius: 50%; flex-shrink: 0;
   border: 2px solid rgba(255, 255, 255, .2); border-top-color: var(--accent);
   animation: spin .8s linear infinite;
 }
 @keyframes spin { to { transform: rotate(360deg); } }
 .err-box { border-color: rgba(255, 107, 107, .45); }
-/* 出错/已停止之后，进度条必须"死掉"：不能再有在跑的动画，否则看起来还在生成 */
-.err-box .step.now::after { animation: none; opacity: .3; }
-.err-box .step.now { background: rgba(255, 107, 107, .30); }
-.err-box .step-names span.on { color: var(--muted); }
-.err-box .step.done { background: rgba(255, 255, 255, .18); }
 .err-title { color: var(--danger); font-weight: 600; font-size: 13.5px; }
 .err-hint {
   margin-top: 9px; font-size: 12px; line-height: 1.6; color: #ffd9a8;
@@ -391,15 +390,6 @@ select {
   .composer { padding: 10px 14px 14px; }
   .send { padding: 9px 16px; }
 }
-
-/* 精确尺寸导出选择框（2026-10-16）：外观与 .act 按钮一致 */
-.size-select {
-  padding: 5px 8px; border-radius: 9px; font-size: 11.5px; font-family: inherit;
-  color: var(--muted); background: rgba(255,255,255,.06);
-  border: 1px solid rgba(255,255,255,.18); cursor: pointer;
-}
-.size-select:hover { color: var(--fg); border-color: rgba(255,255,255,.34); }
-.size-select option { background: #140a12; color: #eee; }
 
 /* 服务端更新提示条（2026-10-16）：部署后自动提示并倒计时刷新 */
 .update-bar {
