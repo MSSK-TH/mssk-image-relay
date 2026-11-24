@@ -344,8 +344,11 @@ function newConversation(user) {
  */
 function buildInput(conv, { prompt, refDataUrls = [] }) {
   const input = [];
-  const history = conv.messages.filter((m) => m.text);
-  for (const m of history) {
+  // 【2026-11-24】修旧 bug：streamGenerate 在调 buildInput 前已经把本轮 userMsg push 进了 conv.messages，
+  // 以前直接遍历 conv.messages 会把当前提示词重复发两遍；这里改为只取历史轮次（slice(0, -1)）。
+  const prior = Array.isArray(conv.messages) ? conv.messages.slice(0, -1) : [];
+  for (const m of prior) {
+    if (!m || !m.text) continue;
     if (m.role === 'user') {
       input.push({ type: 'message', role: 'user', content: [{ type: 'input_text', text: m.text }] });
     } else {
@@ -355,7 +358,7 @@ function buildInput(conv, { prompt, refDataUrls = [] }) {
 
   const images = [...refDataUrls];
   let text = prompt;
-  if (images.length) {
+  if (images.length > 1) {
     const labels = images.map((_, i) => `参考图${i + 1}`).join('、');
     text = `（本次附带 ${images.length} 张图，按出现顺序依次是：${labels}）\n${prompt}`;
   }
@@ -365,53 +368,58 @@ function buildInput(conv, { prompt, refDataUrls = [] }) {
   return input;
 }
 
-/**
- * 推理档位：上游是**按模型**校验的，所以这里也按模型给清单。
- *
- * ⚠️ 两个来源不一致，以**实测能跑通**的为准：
- *   · 官方下发给客户端的目录（~/.codex/models_cache.json）声称 sol 支持 low..ultra、默认 low
- *   · 但实际打上去：ultra → 400 `Invalid value: 'ultra'`；
- *     minimal → 400 `not supported with the 'gpt-5.6-sol' model`；
- *     不传 → 上游回显 medium。
- *   结论：目录比这条 API 面新（中转站是以 `originator: codex_cli_rs` 身份打上去的）。
- *   所以按实测表来，不然用户选了就 400。
- */
+const CODEX_IMAGE_INSTRUCTIONS = [
+  '你是专业图像生成执行助手，服务于网页生图客户端，请严格协同以下原则：',
+  '1. 若用户提示词已经详细完整（包含具体主体、构图、光线、画幅比例、风格或细节要求），请忠实保留用户的全部描述与原始意图，直接调用 image_generation 生成，不要擅自删改或替用户更改画幅/主体/风格。',
+  '2. 若用户只给出简短想法、或基于本对话历史提出的修改要求，请结合对话上下文补全合理的视觉细节后调用 image_generation。',
+  '3. 除非用户明确要求讨论方案或存在无法判断的明显冲突，否则直接调用 image_generation 出图。',
+].join('\n');
+
 const EFFORT_BY_MODEL = {
-  // 【2026-11-18 实测】
-  //   · ultra：上游 200 接受，实际按 max 执行（"自动任务委派"是客户端行为）
-  //   · ultrafast：不是 effort，是 service_tier（客户端的 Fast/Ultrafast 速度档），别放这里
-  //   · minimal 五个模型全不支持；gpt-5.5 连 max 都不支持
-  'gpt-5.5': ['none', 'low', 'medium', 'high', 'xhigh'],
-  'gpt-5.6-luna': ['none', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
-  'gpt-5.6-sol': ['none', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
-  'gpt-5.6-terra': ['none', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
-  'gpt-6-astra': ['none', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
-  'gpt-6.1-sol': ['none', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
-  'gpt-6.1-terra': ['none', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
-  'gpt-6.2-sol': ['none', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
-  'gpt-6.2-astra': ['none', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+  // 【2026-11-24】Codex Responses 实测档位（minimal 全不支持；gpt-5.5 不支持 max；ultra 实际按 max 执行故简化为 5 档）
+  'gpt-5.5': ['low', 'medium', 'high', 'xhigh'],
+  'gpt-5.6-luna': ['low', 'medium', 'high', 'xhigh', 'max'],
+  'gpt-5.6-sol': ['low', 'medium', 'high', 'xhigh', 'max'],
+  'gpt-5.6-terra': ['low', 'medium', 'high', 'xhigh', 'max'],
+  'gpt-6-luna': ['low', 'medium', 'high', 'xhigh', 'max'],
+  'gpt-6-sol': ['low', 'medium', 'high', 'xhigh', 'max'],
+  'gpt-6-astra': ['low', 'medium', 'high', 'xhigh', 'max'],
+  'gpt-6.1-sol': ['low', 'medium', 'high', 'xhigh', 'max'],
+  'gpt-6.1-terra': ['low', 'medium', 'high', 'xhigh', 'max'],
+  'gpt-6.2-sol': ['low', 'medium', 'high', 'xhigh', 'max'],
+  'gpt-6.2-astra': ['low', 'medium', 'high', 'xhigh', 'max'],
 };
-const DEFAULT_EFFORTS = ['none', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
+const DEFAULT_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
 const effortsFor = (model) => EFFORT_BY_MODEL[model] || DEFAULT_EFFORTS;
 
-/** 可用模型清单：从上游 /v1/models 拉，只留支持 Responses、且不是图片模型的
- *  注意：gpt-image-2 这类图片模型也报 openai-response，但它是「空端点」——
- *  在这条链路上选它只会误导用户，所以按端点类型 + 名字双重排除。
- */const FALLBACK_MODELS = ['gpt-5.5', 'gpt-5.6-luna', 'gpt-5.6-sol', 'gpt-5.6-terra', 'gpt-6-astra'];
+const CODEX_MODEL_ORDER = [
+  'gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.1-sol', 'gpt-6.1-terra',
+  'gpt-6-sol', 'gpt-6-astra', 'gpt-6-luna',
+  'gpt-5.6-sol', 'gpt-5.6-luna', 'gpt-5.6-terra', 'gpt-5.5',
+];
+const FALLBACK_MODELS = ['gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6-astra', 'gpt-5.6-sol'];
 let modelsCache = { at: 0, list: FALLBACK_MODELS };
 async function listModels() {
   if (Date.now() - modelsCache.at < 10 * 60 * 1000) return modelsCache.list;
   try {
-    const r = await fetch(API_BASE + '/models', { headers: { Authorization: `Bearer ${CFG.relayToken}` } });
+    const r = await fetch(API_BASE + '/models', { headers: { Authorization: `Bearer ${CFG.relayToken}` }, signal: AbortSignal.timeout(8000) });
     if (r.ok) {
       const j = await r.json();
       const list = (j.data || [])
         .filter((m) => Array.isArray(m.supported_endpoint_types) && m.supported_endpoint_types.includes('openai-response'))
-        // 排除图片模型：它们虽然也声明 openai-response，但这里选它跑不通
         .filter((m) => !(Array.isArray(m.supported_endpoint_types) && m.supported_endpoint_types.includes('image-generation')))
-        .filter((m) => !/^gpt-image/i.test(m.id))
+        .filter((m) => !/(?:^gpt-image|auto-review|gpt-reserve|memory4)/i.test(m.id))
         .map((m) => m.id);
-      if (list.length) { modelsCache = { at: Date.now(), list }; return list; }
+      if (list.length) {
+        list.sort((a, b) => {
+          const ia = CODEX_MODEL_ORDER.indexOf(a);
+          const ib = CODEX_MODEL_ORDER.indexOf(b);
+          if (ia !== -1 || ib !== -1) return (ia === -1 ? 999 : ia) - (ib === -1 ? 999 : ib);
+          return b.localeCompare(a);
+        });
+        modelsCache = { at: Date.now(), list };
+        return list;
+      }
       log('上游模型列表里没有支持 Responses 的模型，用兜底清单');
     }
   } catch (e) { log('拉模型列表失败，用兜底清单：', e.message); }
@@ -627,7 +635,12 @@ async function streamGenerate({ conv, prompt, refs = [], model, effort, imageMod
   // 【2026-11-24】对齐官方 ChatGPT 网页端：完全原样透传用户输入，不再暗中在开头拼接
   // "Requirements: Aspect ratio / transparent background"，避免和用户提示词里的画幅描述打架。
   const effPrompt = prompt;
-  const isCodex = pipeline === 'codex' || /^codex-/i.test(imageModel || '');
+  const isCodex = pipeline === 'codex';
+  const isCodexDirect = isCodex && effort === 'direct';
+  // 【2026-11-24】Codex 原生协同路由：
+  //   · effort === 'direct'（直出）→ 直打 /v1/images/* (codex-gpt-image-2.6-flare)，最快、零改写
+  //   · effort 为 low/medium/high/xhigh/max → 走 /v1/responses + 所选 Codex 对话模型 + 推理档 + imagegen 风格协同指令
+  const useResponses = CFG.generatePath === 'responses' || (isCodex && !isCodexDirect);
   const useImageModel = isCodex
     ? (CFG.imageModelChoices.includes(imageModel) && /^codex-/i.test(imageModel) ? imageModel : 'codex-gpt-image-2.6-flare')
     : (CFG.imageModelChoices.includes(imageModel) && !/^codex-/i.test(imageModel) ? imageModel : 'gpt-image-2');
@@ -653,12 +666,14 @@ async function streamGenerate({ conv, prompt, refs = [], model, effort, imageMod
 
   const body = {
     model: model || CFG.relayModel,
+    store: false,
     stream: true,
+    instructions: CODEX_IMAGE_INSTRUCTIONS,
     tools: [{ type: 'image_generation' }],
     tool_choice: { type: 'image_generation' },
     input: buildInput(conv, { prompt: effPrompt, refDataUrls: refs.map((r) => r.dataUrl) }),
   };
-  if (effort) body.reasoning = { effort };
+  if (effort && effort !== 'direct') body.reasoning = { effort };
 
   const send = (obj) => {
     if (obj && obj.stage) {                     // 把阶段记到 job 上，刷新后能恢复进度
@@ -673,7 +688,7 @@ async function streamGenerate({ conv, prompt, refs = [], model, effort, imageMod
   let clientGone = false;      // 断线只表示不再往这个 res 写，任务继续跑完并落库
   const onClose = () => { clientGone = true; };
   res.on('close', onClose);
-  const wallMs = CFG.generatePath === 'native' ? CFG.nativeWallMs : CFG.requestTimeoutMs;
+  const wallMs = CFG.nativeWallMs;
   const timer = setTimeout(() => ac.abort('timeout'), wallMs);
   // 定时发心跳：给用户实时反馈，同时防止 Cloudflare / 反代 100s 空闲掐断
   const ticker = setInterval(() => {
@@ -705,7 +720,7 @@ async function streamGenerate({ conv, prompt, refs = [], model, effort, imageMod
       send({ type: 'stage', stage: 'retrying', label: `上游这次未返回内容，正在重试 ${attempt}/${attempts}…` });
       await sleep(CFG.retryDelayMs);
     }
-    if (CFG.generatePath === 'native') {
+    if (!useResponses) {
       const nativeUrl = refs.length
         ? `${CFG.relayBase}/v1/images/edits`
         : `${CFG.relayBase}/v1/images/generations`;
@@ -839,6 +854,7 @@ async function streamGenerate({ conv, prompt, refs = [], model, effort, imageMod
       if (attempt < attempts) { log(`⚠️ images接口第 ${attempt} 次没有图片，准备重试`); continue; }
       break;
     }
+    log(`→ Codex Responses 路由 model=${body.model} effort=${effort || 'default'} refs=${refs.length}`);
     const r = await fetch(RESPONSES_URL, {
       method: 'POST',
       headers: { Authorization: `Bearer ${CFG.relayToken}`, 'Content-Type': 'application/json' },
@@ -848,7 +864,7 @@ async function streamGenerate({ conv, prompt, refs = [], model, effort, imageMod
     if (!r.ok) {
       const txt = await r.text().catch(() => '');
       log('上游 HTTP', r.status, txt.slice(0, 200));
-      send({ type: 'error', message: `中转站返回 HTTP ${r.status}`, detail: txt.slice(0, 600), ...classifyError(txt) });
+      send({ type: 'error', message: `中转站返回 HTTP ${r.status}`, detail: txt.slice(0, 600), ...classifyError(txt, { pipeline: 'codex' }) });
       failed = true;
       break;
     }
@@ -856,6 +872,7 @@ async function streamGenerate({ conv, prompt, refs = [], model, effort, imageMod
     const reader = r.body.getReader();
     const dec = new TextDecoder();
     let buf = '';
+    let respMeta = {};
     while (true) {
       const { done, value } = await reader.read();
       if (done) break;
@@ -870,13 +887,9 @@ async function streamGenerate({ conv, prompt, refs = [], model, effort, imageMod
         if (!ev || ev === 'keepalive') continue;
         const st = stageOf(ev);
         if (st && st.stage !== lastStage) { lastStage = st.stage; send({ type: 'stage', elapsed: (Date.now() - t0) / 1000, ...st }); }
-        // 流内错误（HTTP 200 但流里报错：上游过载就是这样）
         if (ev === 'response.failed' || /"type"\s*:\s*"error"/.test(data)) {
           const msg = /"message"\s*:\s*"([^"]+)"/.exec(data)?.[1] || '上游返回错误';
-          const cls = classifyError(msg);
-          // ⚠️ 这里以前**不打日志** —— 结果上游过载在运维视角是完全隐形的：
-          // 2026-09-22 02:34~02:53 连续 5 次失败，站点日志里一行痕迹都没有，
-          // 只能靠 new-api 那边的「上游没有返回计费信息」反推。必须留下。
+          const cls = classifyError(msg, { pipeline: 'codex' });
           log(`⚠️ 上游流内报错 [${cls.code}] 用时 ${((Date.now() - t0) / 1000).toFixed(1)}s：${msg.slice(0, 200)}`);
           send({ type: 'error', message: msg, ...cls });
           failed = true;
@@ -886,16 +899,43 @@ async function streamGenerate({ conv, prompt, refs = [], model, effort, imageMod
         if (ev === 'response.image_generation_call.completed' && !resultB64) {
           resultB64 = /"result"\s*:\s*"([A-Za-z0-9+/=]{2000,})"/.exec(data)?.[1] || null;
         }
+        if (ev === 'response.completed') {
+          try {
+            const j = JSON.parse(data);
+            const rr = j?.response || j;
+            if (rr?.model) usedUpstreamModel = String(rr.model);
+            const imgCall = (rr?.output || []).find((o) => o && o.type === 'image_generation_call');
+            respMeta = {
+              model: rr?.model || '',
+              reasoning: rr?.reasoning?.effort || '',
+              imgSize: imgCall?.size || '',
+              imgQuality: imgCall?.quality || '',
+              imgModel: imgCall?.model || '',
+              imgOutputFormat: imgCall?.output_format || '',
+              tools: (rr?.tools || []).map((t) => ({ type: t?.type, model: t?.model, size: t?.size, quality: t?.quality })),
+            };
+          } catch { /* ignore */ }
+        }
         const partText = /"text"\s*:\s*"((?:[^"\\]|\\.)*)"/.exec(data)?.[1];
-        if (ev === 'response.output_text.done' && partText) finalText = partText;
+        if (ev === 'response.output_text.done' && partText) {
+          try { finalText = JSON.parse(`"${partText}"`); } catch { finalText = partText; }
+        }
       }
     }
-    if (failed) break;                 // 硬错误：错误事件已经发过了
-    if (resultB64) break;              // 拿到图，收工
-    // 内容安全拒绝：同一个提示词重试必然再被拒，只会白烧额度 → 直接跳出，把上游原话还给用户
+    if (Object.keys(respMeta).length) {
+      log(`   [responses-meta] reqModel=${body.model} effort=${effort || '-'} meta=${JSON.stringify(respMeta)}`);
+    }
+    if (failed) break;
+    if (resultB64) {
+      log(`✅ Codex Responses 出图 1 张 ${(resultB64.length / 1024 / 1.37).toFixed(0)}KB 用时 ${((Date.now() - t0) / 1000).toFixed(1)}s`);
+      break;
+    }
+    // 非拒画纯文本回复（例如模型反问确认细节）直接留在对话流里
+    if (finalText && finalText.trim() && !isRefusalText(finalText) && !isRefusalText(all)) {
+      textOnlyReply = finalText.trim();
+      break;
+    }
     if (isRefusalText(finalText) || isRefusalText(all)) break;
-    // 其余情况（HTTP 200 但流里没有图片数据）：上游是"成簇"瞬时失败的，
-    // 换一个全新请求往往就出来了（网关侧实测：同一请求上一次 56.7s 成功、下一次 13s 就没有数据）
     if (attempt < attempts) { log(`⚠️ 第 ${attempt} 次没有图片数据，准备重试`); continue; }
    }
   } catch (e) {
@@ -923,7 +963,7 @@ async function streamGenerate({ conv, prompt, refs = [], model, effort, imageMod
     res.off('close', onClose);
   }
 
-  // 【2026-11-24】网页管线纯文本回复（Point 8 进阶方案）：直接落为助手文字消息，不撤回用户消息，方便同对话继续追答
+  // 【2026-11-24】纯文本回复（Point 8 进阶方案，网页管线与 Codex Responses 共用）：直接落为助手文字消息，方便同对话继续追答
   if (!failed && !resultB64 && textOnlyReply) {
     const assistantMsg = {
       role: 'assistant',
@@ -932,11 +972,11 @@ async function streamGenerate({ conv, prompt, refs = [], model, effort, imageMod
       images: [],
       meta: {
         elapsed: (Date.now() - t0) / 1000,
-        pipeline: 'web',
-        mode: webMode || 'chat',
-        model: usedUpstreamModel || webModel || modelLabel || 'gpt-image-2',
-        modelLabel: modelLabel || '',
-        effort: effortLabel || webEffort || '',
+        pipeline: isCodex ? 'codex' : 'web',
+        ...(isCodex ? { codexMode: 'responses' } : { mode: webMode || 'chat' }),
+        model: isCodex ? (usedUpstreamModel || model) : (usedUpstreamModel || webModel || modelLabel || 'gpt-image-2'),
+        modelLabel: isCodex ? (model || usedUpstreamModel) : (modelLabel || ''),
+        effort: isCodex ? (effortLabel || effort || '') : (effortLabel || webEffort || ''),
         textOnly: true,
       },
     };
@@ -1044,10 +1084,16 @@ async function streamGenerate({ conv, prompt, refs = [], model, effort, imageMod
     meta: {
       elapsed: (Date.now() - t0) / 1000,
       pipeline: isCodex ? 'codex' : 'web',
-      ...(isCodex ? {} : { mode: webMode || 'chat' }),
-      model: isCodex ? useImageModel : (usedUpstreamModel || webModel || modelLabel || 'gpt-image-2'),
-      modelLabel: isCodex ? (CODEX_IMAGE_LABELS[useImageModel] || useImageModel) : (modelLabel || ''),
-      effort: isCodex ? '' : (effortLabel || webEffort || ''),
+      ...(isCodex ? { codexMode: isCodexDirect ? 'direct' : 'responses' } : { mode: webMode || 'chat' }),
+      model: isCodex
+        ? (isCodexDirect ? useImageModel : (usedUpstreamModel || model))
+        : (usedUpstreamModel || webModel || modelLabel || 'gpt-image-2'),
+      modelLabel: isCodex
+        ? (isCodexDirect ? 'Codex 直出 (2.6-flare)' : (model || usedUpstreamModel))
+        : (modelLabel || ''),
+      effort: isCodex
+        ? (isCodexDirect ? '直出' : (effortLabel || effort || ''))
+        : (effortLabel || webEffort || ''),
       ...(degradedNote ? { degraded: true, degradedReason: degradedNote } : {}),
     },
   };
@@ -1164,19 +1210,23 @@ async function handleRequest(req, res) {
     if (p === '/api/models') {
       return needAuth(async () => {
         const pipeline = String(url.searchParams.get('pipeline') || 'web');
-        // 【2026-11-24】Codex 原生直接展示真正生效的原生图像模型（不再展示无用的文本模型和假推理档）
+        // 【2026-11-24】Codex 原生协同模式：返回真实 Codex 对话模型 + [直出 | 低 | 中 | 高 | 极高 | 最高]
+        //   · 选「直出」→ 直打 /v1/images/* (codex-gpt-image-2.6-flare)，最快、零改写
+        //   · 选「低~最高」→ 走 /v1/responses + 所选 Codex 对话模型 + 推理档 + 协同指令（详细提示忠实透传，简短提示智能补全）
         if (pipeline === 'codex') {
-          const list = await listCodexImageModels();
-          const labels = {};
-          for (const m of list) labels[m] = CODEX_IMAGE_LABELS[m] || m;
+          const list = await listModels();
+          const effortsByModel = {};
+          for (const m of list) effortsByModel[m] = ['direct', ...effortsFor(m)];
+          const defModel = list[0] || CFG.relayModel;
           return json(res, 200, {
             pipeline,
             models: list,
-            labels,
-            effortsByModel: {},
+            labels: {},
+            effortsByModel,
             presetMap: {},
-            efforts: [],
-            default: { model: list[0] || 'codex-gpt-image-2.6-flare', effort: '' },
+            efforts: effortsByModel[defModel] || ['direct', 'low', 'medium', 'high', 'xhigh', 'max'],
+            default: { model: defModel, effort: 'medium' },
+            directImageModel: 'codex-gpt-image-2.6-flare',
             mode: '',
           });
         }
@@ -1314,18 +1364,24 @@ async function handleRequest(req, res) {
           return json(res, 429, { error: `发得太快了，${Math.ceil((CFG.minGapMs - (Date.now() - last)) / 1000)} 秒后再试` });
         }
 
-        // 仅老路 responses 才需要校验 relay 对话模型；当前默认 /v1/images/* 直接跳过多余的 /v1/models 往返
-        let model = CFG.relayModel;
-        let effort = '';
-        if (CFG.generatePath === 'responses') {
-          const models = await listModels();
-          model = models.includes(String(b.model || '')) ? String(b.model) : CFG.relayModel;
-          effort = effortsFor(model).includes(String(b.effort || '')) ? String(b.effort) : '';
-        }
-
         const pipeline = b.pipeline === 'codex' || /^codex-/i.test(String(b.imageModel || '')) ? 'codex' : 'web';
         const rawImageModel = String(b.imageModel || '');
         const imageModel = CFG.imageModelChoices.includes(rawImageModel) ? rawImageModel : '';
+
+        // Codex 原生（走 Responses 或直出）需要校验真实 Codex 对话模型与推理档；网页优先直接跳过多余的 /v1/models 往返
+        let model = CFG.relayModel;
+        let effort = '';
+        if (pipeline === 'codex' || CFG.generatePath === 'responses') {
+          const models = await listModels();
+          model = models.includes(String(b.model || '')) ? String(b.model) : (models[0] || CFG.relayModel);
+          const reqEff = String(b.effort || '').trim();
+          if (reqEff === 'direct') {
+            effort = 'direct';
+          } else {
+            const allowed = effortsFor(model);
+            effort = allowed.includes(reqEff) ? reqEff : (allowed.includes('medium') ? 'medium' : (allowed[0] || ''));
+          }
+        }
 
         lastStart.set(session.user, Date.now());
         inFlight.add(key);

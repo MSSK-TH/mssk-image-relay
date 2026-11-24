@@ -656,6 +656,25 @@ async function generateViaNative({ prompt, model, refDataUrls, size, quality, ba
       });
 
       // ── 流式读取：兼容 SSE（我们请求的）与一次性 JSON（万一上游忽略 stream）──
+      // 【2026-11-24】零风控被动追查日志：仅记录 OpenAI 本来就会返回的响应头与非 b64_json 元字段，
+      // 不发额外请求、不改请求体/头，用于实锤核对原生端点真实回显的模型/尺寸/质量元数据。
+      const pickHdrs = {};
+      for (const hk of ['openai-model', 'x-model', 'openai-version', 'openai-processing-ms', 'x-request-id', 'content-type']) {
+        const hv = r.headers.get(hk);
+        if (hv) pickHdrs[hk] = hv;
+      }
+      const nativeMeta = { types: [] };
+      const collectMeta = (obj) => {
+        if (!obj || typeof obj !== 'object') return;
+        if (obj.type && !nativeMeta.types.includes(obj.type)) nativeMeta.types.push(obj.type);
+        for (const k of ['model', 'size', 'quality', 'output_format', 'background', 'created', 'usage']) {
+          if (obj[k] !== undefined && obj[k] !== null) nativeMeta[k] = obj[k];
+        }
+        if (typeof obj.revised_prompt === 'string' && obj.revised_prompt) {
+          nativeMeta.revisedPromptLen = obj.revised_prompt.length;
+        }
+      };
+
       const ctype = String(r.headers.get('content-type') || '');
       let text = '';
       let b64FromStream = '';
@@ -674,6 +693,7 @@ async function generateViaNative({ prompt, model, refDataUrls, size, quality, ba
             if (!dataLine) continue;
             let payload = null;
             try { payload = JSON.parse(dataLine.slice(5).trim()); } catch { continue; }
+            collectMeta(payload);
             if (payload?.b64_json) b64FromStream = String(payload.b64_json);
             if (payload?.error || payload?.type === 'error') {
               refusalText = JSON.stringify(payload).slice(0, 600);
@@ -692,7 +712,9 @@ async function generateViaNative({ prompt, model, refDataUrls, size, quality, ba
         } else if (text) {
           let parsed = null;
           try { parsed = JSON.parse(text); } catch { /* ignore */ }
+          collectMeta(parsed);
           first = parsed?.data?.[0] || {};
+          collectMeta(first);
         }
         const b64 = String(first.b64_json || '');
         if (!b64) {
@@ -701,8 +723,9 @@ async function generateViaNative({ prompt, model, refDataUrls, size, quality, ba
             { upstream: true },
           );
         }
+        log(`   [native-meta] reqModel=${model} status=${r.status} hdrs=${JSON.stringify(pickHdrs)} meta=${JSON.stringify(nativeMeta)}`);
         log(`   ⚡ codex原生端点 ${path} 出图 ${(b64.length / 1024 / 1.37).toFixed(0)}KB ${Date.now() - t0}ms${first.size ? ' ' + first.size : ''}${b64FromStream ? ' [sse]' : ''}`);
-        return { b64, elapsed: Date.now() - t0, native: true };
+        return { b64, elapsed: Date.now() - t0, native: true, model: nativeMeta.model || model };
       }
       if (!text) text = refusalText;
 

@@ -50,7 +50,7 @@ const state = {
 const REF_MAX = 4;
 const REF_MAX_MB = 8;
 const EFFORT_LABEL = {
-  none: '无（最快）', min: '轻度', low: '低', standard: '中', medium: '中',
+  direct: '直出', none: '无（最快）', min: '轻度', low: '低', standard: '中', medium: '中',
   extended: '高', high: '高', xhigh: '极高', max: '最高',
 };
 
@@ -241,30 +241,37 @@ function initModelPicker() {
 
   const render = () => {
     const isCodex = state.pipeline === 'codex';
-    const efforts = isCodex ? [] : effortsForModel(state.model);
-    if (!isCodex && efforts.length && !efforts.includes(state.effort)) {
-      state.effort = efforts.includes('中') ? '中' : efforts[0];
+    const efforts = effortsForModel(state.model);
+    if (efforts.length && !efforts.includes(state.effort)) {
+      state.effort = efforts.includes('中') ? '中' : (efforts.includes('medium') ? 'medium' : efforts[0]);
     }
-    if (isCodex || !efforts.length) state.effort = '';
+    if (!efforts.length) state.effort = '';
 
-    // 1) 触发按钮：模型名 + 思考程度小徽章 + 下拉箭头（完全贴合 ChatGPT 网页端左上角）
-    const displayName = state.modelLabels[state.model] || state.model || '选择模型';
-    const effortLabel = state.effort ? (EFFORT_LABEL[state.effort] || state.effort) : '';
+    // 1) 触发按钮：模型名 + 思考/推理档 + 下拉箭头（网页优先与 Codex 原生体验完全统一）
+    const isDirect = isCodex && state.effort === 'direct';
+    const displayName = isDirect
+      ? 'Codex 直出'
+      : (state.modelLabels[state.model] || state.model || '选择模型');
+    const effortLabel = isDirect
+      ? '2.6-flare'
+      : (state.effort ? (EFFORT_LABEL[state.effort] || state.effort) : '');
     btn.innerHTML = '';
     btn.append(el('span', 'picker-name', displayName));
-    if (!isCodex && effortLabel) btn.append(el('span', 'picker-effort', effortLabel));
+    if (effortLabel) btn.append(el('span', 'picker-effort', effortLabel));
     btn.append(el('span', 'caret', '▾'));
     btn.title = isCodex
-      ? `Codex 原生图像模型：${displayName}`
+      ? (isDirect
+        ? 'Codex 直出：跳过对话模型直连 codex-gpt-image-2.6-flare（最快、零改写）'
+        : `Codex 对话生图：${displayName} · 推理：${effortLabel}（详细提示词忠实透传，简短提示词智能补全）`)
       : `模型：${displayName}${effortLabel ? ` · 思考：${effortLabel}` : ''}（点此切换模型与思考程度）`;
 
-    // 2) 弹层内容：模型列表 + 底部固定思考程度分段条
+    // 2) 弹层内容：模型列表 + 底部固定思考/推理程度分段条
     pop.innerHTML = '';
 
     const secModel = el('div', 'picker-sec');
     const headModel = el('div', 'picker-head');
     headModel.append(el('span', null, isCodex
-      ? 'Codex 原生图像模型'
+      ? 'Codex 对话模型'
       : `模型 · ${state.webMode === 'work' ? '工作模式' : '聊天模式'}`));
     secModel.append(headModel);
 
@@ -284,28 +291,29 @@ function initModelPicker() {
         e.stopPropagation();
         const changed = !!state.model && state.model !== m;
         state.model = m;
-        const nextEfforts = isCodex ? [] : effortsForModel(m);
-        if (!isCodex && nextEfforts.length && !nextEfforts.includes(state.effort)) {
-          state.effort = nextEfforts.includes('中') ? '中' : nextEfforts[0];
+        const nextEfforts = effortsForModel(m);
+        if (nextEfforts.length && !nextEfforts.includes(state.effort)) {
+          state.effort = nextEfforts.includes('中') ? '中' : (nextEfforts.includes('medium') ? 'medium' : nextEfforts[0]);
         }
         savePrefs();
         render();
-        if (changed && !isCodex) hintModelSwitch('model');
-        // Codex 无思考档、或点了当前已选模型 → 立刻收起；换了新网页模型则保持展开方便顺手选思考程度
-        if (isCodex || !nextEfforts.length || !changed) close();
+        if (changed) hintModelSwitch('model');
+        if (!nextEfforts.length || !changed) close();
       });
       listBox.append(opt);
     }
     secModel.append(listBox);
     pop.append(secModel);
 
-    if (!isCodex && efforts.length) {
+    if (efforts.length) {
       const secEff = el('div', 'picker-sec');
       const headEff = el('div', 'picker-head');
-      headEff.append(el('span', null, '思考程度'));
-      const preset = (state.presetMap[state.model] || {})[state.effort];
-      if (preset && preset.slug) {
-        headEff.append(el('span', 'picker-slug', preset.slug));
+      headEff.append(el('span', null, isCodex ? '推理程度' : '思考程度'));
+      if (isCodex) {
+        headEff.append(el('span', 'picker-slug', isDirect ? '跳过 Agent → 2.6-flare' : 'Responses · 详细直出'));
+      } else {
+        const preset = (state.presetMap[state.model] || {})[state.effort];
+        if (preset && preset.slug) headEff.append(el('span', 'picker-slug', preset.slug));
       }
       secEff.append(headEff);
 
@@ -314,6 +322,9 @@ function initModelPicker() {
         const efLabel = EFFORT_LABEL[ef] || ef;
         const pBtn = el('button', 'effort-pill' + (ef === state.effort ? ' on' : ''), efLabel);
         pBtn.type = 'button';
+        if (isCodex && ef === 'direct') {
+          pBtn.title = '跳过对话模型，直接用 codex-gpt-image-2.6-flare 极速出图（适合已写好的详细提示词）';
+        }
         pBtn.addEventListener('click', (e) => {
           e.stopPropagation();
           state.effort = ef;
@@ -348,6 +359,7 @@ function savePrefs() {
   };
   if (state.pipeline === 'codex') {
     next.modelCodex = state.model;
+    next.effortCodex = state.effort;
   } else if (state.webMode === 'work') {
     next.modelWebWork = state.model;
     next.effortWork = state.effort;
@@ -378,13 +390,15 @@ async function loadModels() {
     ? savedModel
     : (info.default && state.models.includes(info.default.model) ? info.default.model : (state.models[0] || ''));
 
-  const savedEffort = state.webMode === 'work'
-    ? (saved.effortWork || saved.effortChoice)
-    : (saved.effortChat || saved.effortChoice);
+  const savedEffort = state.pipeline === 'codex'
+    ? saved.effortCodex
+    : (state.webMode === 'work'
+      ? (saved.effortWork || saved.effortChoice)
+      : (saved.effortChat || saved.effortChoice));
   const availEfforts = effortsForModel(state.model);
   state.effort = availEfforts.includes(savedEffort)
     ? savedEffort
-    : (availEfforts.includes('中') ? '中' : (availEfforts[0] || ''));
+    : (availEfforts.includes('中') ? '中' : (availEfforts.includes('medium') ? 'medium' : (availEfforts[0] || '')));
 
   const pg = $('#pipelineGroup');
   if (pg) [...pg.querySelectorAll('.seg-btn')].forEach((c) => c.classList.toggle('active', c.dataset.pipeline === state.pipeline));
@@ -696,7 +710,11 @@ function appendMetaCommon(meta, m) {
   const modelText = m.meta?.modelLabel || m.meta?.model || '';
   if (modelText) meta.appendChild(el('span', null, modelText));
   if (m.meta?.pipeline === 'codex') {
-    meta.appendChild(el('span', null, 'Codex 原生'));
+    const parts = ['Codex 原生'];
+    if (m.meta?.effort && m.meta.effort !== '(默认)' && m.meta.effort !== '直出') {
+      parts.push(EFFORT_LABEL[m.meta.effort] || m.meta.effort);
+    }
+    meta.appendChild(el('span', null, parts.join(' · ')));
   } else {
     const parts = [];
     if (m.meta?.mode === 'work') parts.push('工作');
@@ -1019,10 +1037,11 @@ async function generate(job) {
   const payload = {
     prompt,
     pipeline: state.pipeline,
-    imageModel: isCodex ? (state.model || 'codex-gpt-image-2.6-flare') : 'gpt-image-2',
+    imageModel: isCodex ? 'codex-gpt-image-2.6-flare' : 'gpt-image-2',
     model: state.model,
-    modelLabel: isCodex ? (state.modelLabels[state.model] || state.model) : state.model,
-    effortLabel: isCodex ? '' : state.effort,
+    effort: isCodex ? state.effort : '',
+    modelLabel: state.modelLabels[state.model] || state.model,
+    effortLabel: EFFORT_LABEL[state.effort] || state.effort,
     ...(isCodex ? {} : {
       web_mode: state.webMode,
       web_model: preset.slug || '',
@@ -1323,7 +1342,7 @@ $('#pipelineGroup').addEventListener('click', (e) => {
   savePrefs();
   loadModels();
   toast(state.pipeline === 'codex'
-    ? 'Codex 原生：直连订阅原生端点（无多轮记忆，可选 2.6 Flare / Sunburst）'
+    ? 'Codex 原生：可选对话模型与推理程度（选「直出」则跳过对话模型最快出图）'
     : '网页优先：走 ChatGPT 网页管线（支持同对话续聊/动图/多图，仅通道故障时回退原生）');
 });
 
