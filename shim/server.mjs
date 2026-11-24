@@ -897,6 +897,17 @@ const server = http.createServer(async (req, res) => {
   // 【2026-10-27】对话续接的钥匙（调用方生成，本进程据此找回上游 conversation_id）
   let webConvKey = '';
   let gifSpeed = '';   // [2026-11-05] GIF 速度档位：0.25/0.5/0.75/1/1.25/1.5/1.75/2
+  let parsedJsonBody = null;
+  // 【2026-11-24】统一从 style.mssk_* 提取网页管线控制项（generations 与 edits JSON/multipart 共用，
+  // 防止走 new-api 的 /v1/images/edits JSON 请求丢失 mssk_conv / mode / model / effort）
+  const applyStyleObj = (st) => {
+    if (!st || typeof st !== 'object') return;
+    if (!webConvKey && st.mssk_conv) webConvKey = String(st.mssk_conv);
+    if (!webMode || webMode === 'chat') { if (st.mssk_mode) webMode = String(st.mssk_mode); }
+    if (!webModel && st.mssk_model) webModel = String(st.mssk_model);
+    if (!webEffort && st.mssk_effort) webEffort = String(st.mssk_effort);
+    if (!gifSpeed && st.mssk_gif_speed) gifSpeed = String(st.mssk_gif_speed);
+  };
 
   if (isEdit) {
     // ---- /v1/images/edits：multipart（Codex 走这条）或 JSON 都支持 ----
@@ -923,18 +934,22 @@ const server = http.createServer(async (req, res) => {
         else if (part.name === 'n') n = Number(part.body.toString('utf8')) || 1;
         else if (part.name === 'background') reqBackground = part.body.toString('utf8').trim();
         else if (part.name === 'web_conv_key') webConvKey = part.body.toString('utf8').trim();
-          else if (part.name === 'gif_speed') gifSpeed = part.body.toString('utf8').trim();
+        else if (part.name === 'gif_speed') gifSpeed = part.body.toString('utf8').trim();
         // 【2026-11-04】multipart 分支以前只认 web_conv_key，web_mode/web_model/web_effort
         // 全被丢掉 → 参考图的请求永远是 web=chat/auto，用户在界面上选的模型对改图无效。
         else if (part.name === 'web_mode') webMode = part.body.toString('utf8').trim();
         else if (part.name === 'web_model') webModel = part.body.toString('utf8').trim();
         else if (part.name === 'web_effort') webEffort = part.body.toString('utf8').trim();
+        else if (part.name === 'style') {
+          try { applyStyleObj(JSON.parse(part.body.toString('utf8'))); } catch { /* ignore non-JSON style */ }
+        }
         // mask：目前只记日志不转发 —— 原生契约是否支持遮罩我们还没验证过（别假装支持）。
         else if (part.name === 'mask') log('   ℹ️ 收到 mask 字段（当前不转发，见 docs）');
       }
     } else {
       let j = null;
       try { j = JSON.parse(rawBuf.toString('utf8') || '{}'); } catch { return apiError(res, 400, 'invalid json'); }
+      parsedJsonBody = j;
       prompt = String(j.prompt || '').trim();
       if (j.model) model = String(j.model);
       if (j.n) n = Number(j.n) || 1;
@@ -943,7 +958,8 @@ const server = http.createServer(async (req, res) => {
       if (j.web_model) webModel = String(j.web_model);
       if (j.web_effort) webEffort = String(j.web_effort);
       if (j.web_conv_key) webConvKey = String(j.web_conv_key);
-        if (j.gif_speed) gifSpeed = String(j.gif_speed);
+      if (j.gif_speed) gifSpeed = String(j.gif_speed);
+      applyStyleObj(j.style);
       // 官方 Codex 的 JSON 契约是 images:[{image_url}]；也兼容单值 image / 裸 base64。
       const raw = Array.isArray(j.images) ? j.images : (j.image ? [j.image] : []);
       for (const entry of raw) {
@@ -961,8 +977,10 @@ const server = http.createServer(async (req, res) => {
     const totalKb = images.reduce((sum, i) => sum + Buffer.from(i.b64, 'base64').length / 1024, 0);
     if (/^(none|undefined|null|auto)$/i.test(String(webEffort || '').trim())) webEffort = '';
     log(`→ images/edits model=${model} images=${images.length} 共${totalKb.toFixed(0)}KB`
-      + ` web=${webMode}/${webModel || 'auto'}/${webEffort || 'none'} prompt=${(prompt || '(空)').slice(0, 50)}`
-      + `${isTestReq(req, null) ? ' [TEST]' : ''}`);
+      + ` web=${webMode}/${webModel || 'auto'}/${webEffort || 'none'}`
+      + `${webConvKey ? ` convKey=${webConvKey.slice(0, 24)}` : ''}`
+      + ` prompt=${(prompt || '(空)').slice(0, 50)}`
+      + `${isTestReq(req, parsedJsonBody) ? ' [TEST]' : ''}`);
   } else {
     // ---- /v1/images/generations ----
     let body;
@@ -971,6 +989,7 @@ const server = http.createServer(async (req, res) => {
     } catch (e) {
       return apiError(res, 400, `invalid json: ${e.message}`);
     }
+    parsedJsonBody = body;
     prompt = String(body.prompt || '').trim();
     if (!prompt) return apiError(res, 400, 'prompt is required');
     if (body.model) model = String(body.model);
@@ -986,18 +1005,13 @@ const server = http.createServer(async (req, res) => {
     if (body.gif_speed) gifSpeed = String(body.gif_speed);   // [2026-11-05] GIF 速度
     // ⚠️ image-web 走 new-api 时，顶层自定义字段会被 new-api 的强类型结构体丢掉，
     //    所以这几个参数走 style（json.RawMessage，能透传）。两种写法都认。
-    if (body.style && typeof body.style === 'object') {
-      const st = body.style;
-      if (!webConvKey && st.mssk_conv) webConvKey = String(st.mssk_conv);
-      if (!webMode || webMode === 'chat') { if (st.mssk_mode) webMode = String(st.mssk_mode); }
-      if (!webModel && st.mssk_model) webModel = String(st.mssk_model);
-      if (!webEffort && st.mssk_effort) webEffort = String(st.mssk_effort);
-      if (!gifSpeed && st.mssk_gif_speed) gifSpeed = String(st.mssk_gif_speed);
-    }
+    applyStyleObj(body.style);
     // 【2026-11-23】全分支统一清洗 webEffort（防 undefined/null/none/auto 漏到上游触发 422）
     if (/^(none|undefined|null|auto)$/i.test(String(webEffort || '').trim())) webEffort = '';
     log(`→ images/generations model=${model} n=${n} size=${body.size || '-'} quality=${body.quality || '-'}`
-      + `${webModel || webEffort || webMode !== 'chat' ? ` web=${webMode}/${webModel || 'auto'}/${webEffort || 'none'}` : ''} prompt=${prompt.slice(0, 60)}`
+      + `${webModel || webEffort || webMode !== 'chat' ? ` web=${webMode}/${webModel || 'auto'}/${webEffort || 'none'}` : ''}`
+      + `${webConvKey ? ` convKey=${webConvKey.slice(0, 24)}` : ''}`
+      + ` prompt=${prompt.slice(0, 60)}`
       + `${isTestReq(req, body) ? ' [TEST]' : ''}`);
   }
 
