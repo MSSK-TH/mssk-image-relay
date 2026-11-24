@@ -932,6 +932,8 @@ const server = http.createServer(async (req, res) => {
         } else if (part.name === 'prompt') prompt = part.body.toString('utf8').trim();
         else if (part.name === 'model') model = part.body.toString('utf8').trim();
         else if (part.name === 'n') n = Number(part.body.toString('utf8')) || 1;
+        else if (part.name === 'size') reqSize = part.body.toString('utf8').trim();
+        else if (part.name === 'quality') reqQuality = part.body.toString('utf8').trim();
         else if (part.name === 'background') reqBackground = part.body.toString('utf8').trim();
         else if (part.name === 'web_conv_key') webConvKey = part.body.toString('utf8').trim();
         else if (part.name === 'gif_speed') gifSpeed = part.body.toString('utf8').trim();
@@ -953,6 +955,8 @@ const server = http.createServer(async (req, res) => {
       prompt = String(j.prompt || '').trim();
       if (j.model) model = String(j.model);
       if (j.n) n = Number(j.n) || 1;
+      if (j.size) reqSize = String(j.size).trim();
+      if (j.quality) reqQuality = String(j.quality).trim();
       if (j.background) reqBackground = String(j.background);
       if (j.web_mode) webMode = String(j.web_mode);
       if (j.web_model) webModel = String(j.web_model);
@@ -973,10 +977,13 @@ const server = http.createServer(async (req, res) => {
     if (!images.length) return apiError(res, 400, 'image is required for /v1/images/edits');
     refDataUrls = images.map((i) => `data:${i.mime};base64,${i.b64}`);
     n = 1; // Codex 的 edits 语义是一次一张
-    effPrompt = prompt || '参考这张图生成一张图';
+    // 【2026-11-24】当调用方显式传了 size（非 auto）/ quality / background 时，
+    // 与 /images/generations 一样用 foldParams 折入提示词（不传或 auto 时 prompt 100% 原样不动，不影响 image-web）
+    effPrompt = foldParams(prompt || '参考这张图生成一张图', reqSize, reqQuality, reqBackground);
     const totalKb = images.reduce((sum, i) => sum + Buffer.from(i.b64, 'base64').length / 1024, 0);
     if (/^(none|undefined|null|auto)$/i.test(String(webEffort || '').trim())) webEffort = '';
     log(`→ images/edits model=${model} images=${images.length} 共${totalKb.toFixed(0)}KB`
+      + `${reqSize && reqSize !== 'auto' ? ` size=${reqSize}` : ''}`
       + ` web=${webMode}/${webModel || 'auto'}/${webEffort || 'none'}`
       + `${webConvKey ? ` convKey=${webConvKey.slice(0, 24)}` : ''}`
       + ` prompt=${(prompt || '(空)').slice(0, 50)}`
@@ -1058,7 +1065,8 @@ const server = http.createServer(async (req, res) => {
           });
         } catch (e) {
           // 续接失败（对话被删 / 过期 / 结构变了 / 号被风控）→ 丢掉记录，按新建对话重试一次。
-          if (!saved) throw e;
+          // 【2026-11-24】内容安全/政策拒画（e.refusal）、代码 bug、新建限流绝不当成"续接失败"重开新对话！
+          if (!saved || e.refusal || e.webBug || e.convQuota) throw e;
           log(`   ↩️ 续接失败（${String(e.message).slice(0, 100)}）→ 丢掉记录，改新建对话重试`);
           forgetConv(webConvKey);
           w = await generateViaWeb({ prompt: effPrompt, refDataUrls, mode: webMode, model: webModel, effort: webEffort, gifSpeed, n });
@@ -1080,12 +1088,15 @@ const server = http.createServer(async (req, res) => {
       } catch (e) {
         // 【2026-11-06】新建对话被限流：直接失败，绝不换端点偷偷画（否则闸门形同虚设）
         if (e.convQuota) throw e;
-        // 【2026-11-06】我们自己的代码错误（ReferenceError/TypeError/SyntaxError）不是"上游不可用"。
-        // 之前这类异常被当成"网页管线不可用"→ 静默降级 codex 端点 → 用户拿到一张来历不明的静态 PNG
-        // （实测：n is not defined 时，上游 GIF 还在画，用户却收到 1774x887 PNG）。
-        const isOurBug = e instanceof ReferenceError || e instanceof TypeError || e instanceof SyntaxError;
+        // 【2026-11-24】网页管线明确内容安全/政策拒绝：绝不降级原生（原生只作网页管线不可用/连接故障时的后路）
+        if (e.refusal) {
+          log(`   🚫 网页管线内容安全/政策拒绝 → 不降级原生，直接返回：${String(e.message).slice(0, 120)}`);
+          throw e;
+        }
+        // 【2026-11-06】我们自己的代码错误（ReferenceError/TypeError/SyntaxError）或 422 请求体异常不是"上游不可用"
+        const isOurBug = e.webBug || e instanceof ReferenceError || e instanceof TypeError || e instanceof SyntaxError;
         if (isOurBug) {
-          log(`   💥 [BUG] 网页管线代码异常（${e.name}: ${e.message}）→ 不降级，直接报错`);
+          log(`   💥 [BUG] 网页管线代码/请求体异常（${e.name}: ${e.message}）→ 不降级，直接报错`);
           throw Object.assign(e, { webBug: true, definitive: false });
         }
         // 【2026-11-04】措辞分清两件事：

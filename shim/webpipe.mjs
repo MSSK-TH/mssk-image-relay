@@ -568,7 +568,14 @@ async function uploadImage(token, dataUrl, index = 1) {
   const r1 = await fetch(BASE + p1, {
     method: 'POST',
     headers: headers(cookie, token, { 'content-type': 'application/json', accept: '*/*' }, p1),
-    body: JSON.stringify({ file_name: name, file_size: buf.length, use_case: 'multimodal' }),
+    body: JSON.stringify({
+      file_name: name,
+      file_size: buf.length,
+      mime_type: mime,
+      use_case: 'multimodal',
+      timezone_offset_min: -480,
+      reset_rate_limits: false,
+    }),
   });
   const t1 = await r1.text();
   if (!r1.ok) throw new Error(`files init HTTP ${r1.status}: ${t1.slice(0, 160)}`);
@@ -594,16 +601,21 @@ async function uploadImage(token, dataUrl, index = 1) {
 }
 
 // ---------------------------------------------------------------- 生成
-async function prepare(token, sentinel, prompt, parts, model) {
+async function prepare(token, sentinel, prompt, parts, model, { refs = [], conversationId = '', parentMessageId = '' } = {}) {
   const cookie = readCookie();
   const p = '/backend-api/f/conversation/prepare';
-  // 【2026-11-18】按网页端真实 /f/conversation/prepare 请求对齐（抓包得到）：
-  //   网页端只发这几个字段；我们之前塞 messages/partial_query/system_hints 是多余的。
+  // 【2026-11-24】按网页端真实 /f/conversation/prepare 抓包对齐：
+  //   带图时附带 attachment_mime_types + prepare_image_upload_ids；续接时带 conversation_id + parent_message_id。
   const body = {
+    ...(refs.length ? {
+      attachment_mime_types: refs.map((r) => r.mime),
+      prepare_image_upload_ids: refs.map((r) => r.file_id),
+    } : {}),
     client_prepare_state: 'sent',
+    ...(conversationId ? { conversation_id: conversationId } : {}),
     action: 'next',
     model,
-    parent_message_id: 'client-created-root',
+    parent_message_id: conversationId ? (parentMessageId || 'client-created-root') : 'client-created-root',
     timezone: 'Asia/Shanghai',
     timezone_offset_min: -480,
     is_do_not_remember: false,
@@ -1050,7 +1062,18 @@ async function generateViaWebInner({
     );
   }
   let token = await getAccessToken();
-  const model = modelOverride || await resolveModel(token);
+  let model = modelOverride || await resolveModel(token);
+  const SLUG_TYPOS = {
+    'gpt-6.2-thinking': 'gpt-6-2-thinking',
+    'gpt-6.2-instant': 'gpt-6-2-instant',
+    'gpt-5.6-sol-thinking': 'gpt-5-6-thinking',
+    'gpt-5.6-sol-instant': 'gpt-5-6-instant',
+  };
+  if (SLUG_TYPOS[String(model || '').toLowerCase()]) {
+    const fixed = SLUG_TYPOS[String(model).toLowerCase()];
+    log(`  ℹ️ 兼容别名：model ${model} → ${fixed}`);
+    model = fixed;
+  }
 
   // 参考图先上传
   const refs = [];
@@ -1099,38 +1122,20 @@ async function generateViaWebInner({
   log(`sentinel persona=${sentinel.persona} turnstile=${sentinel.turnstile}（未强制就无需浏览器）`);
 
   const parts = refs.map((r) => ({
+    asset_pointer: `sediment://${r.file_id}`,
     content_type: 'image_asset_pointer',
-    asset_pointer: `file-service://${r.file_id}`,
-    width: r.width,
     height: r.height,
     size_bytes: r.size,
+    width: r.width,
   }));
   parts.push(prompt);
 
   const cookie = readCookie();
   const p = '/backend-api/f/conversation';
-  const metadata = {
-    developer_mode_connector_ids: [],
-    selected_github_repos: [],
-    selected_all_github_repos: false,
-    system_hints: ['picture_v2'],
-    serialization_metadata: { custom_symbol_offsets: [] },
-  };
-  if (refs.length) {
-    metadata.attachments = refs.map((r) => ({
-      id: r.file_id, mimeType: r.mime, name: r.name, size: r.size, width: r.width, height: r.height,
-    }));
-  }
-  // 【2026-11-18】按网页端真实请求对齐（抓包：/backend-api/f/conversation）
-  //   关键差异：**新对话的 parent_message_id 必须是 'client-created-root'**，
-  //   随机 UUID 会被上游判 422 Invalid conversation body。
-  //   同时补上网页端会带的 turn_attribution / is_do_not_remember / local_function_names /
-  //   genui_state_snapshots，去掉它已不再发送的 conversation_mode / enable_message_followups /
-  //   supports_buffering / paragen_cot_summary_display_override / force_parallel_switch。
-  // 【2026-11-18】按网页端真实 /f/conversation 请求对齐（抓包实锤）：
-  //   · client_prepare_state 必须是 'success'（我们原来发 'sent' → 422）
-  //   · **没有 system_hints**（picture_v2 那套已废弃，带上会被判非法 body）
-  //   · 消息 metadata 只留 automation_creation_attribution
+  // 【2026-11-24】按网页端真实带参考图 /f/conversation 抓包对齐：
+  //   · parts[].asset_pointer 统一使用 sediment://<file_id>（旧版 file-service:// 已过时）
+  //   · attachments[] 修正字段名为 mime_type（旧版误写 mimeType 导致诊断 mime=[?]）并补齐 source:'local'
+  //   · 不带已废弃的 system_hints
   const msgId = crypto.randomUUID();
   const body = {
     turn_attribution: { turn_trigger: 'composer' },
@@ -1143,6 +1148,7 @@ async function generateViaWebInner({
     client_contextual_info: {
       app_name: 'chatgpt.com',
       app_surface: 'codex_browser',
+      supported_beacon_actions: ['open_plan_pricing'],
       has_web_push_capabilities: true,
       web_push_notification_permission: 'default',
     },
@@ -1155,7 +1161,17 @@ async function generateViaWebInner({
       end_turn: null,
       id: msgId,
       metadata: {
-        ...(refs.length ? { attachments: refs.map((r) => ({ id: r.file_id, mimeType: r.mime, name: r.name, size: r.size, width: r.width, height: r.height })) } : {}),
+        ...(refs.length ? {
+          attachments: refs.map((r) => ({
+            height: r.height,
+            id: r.file_id,
+            mime_type: r.mime,
+            name: r.name,
+            size: r.size,
+            source: 'local',
+            width: r.width,
+          })),
+        } : {}),
         automation_creation_attribution: { origin: 'conversation', flow_id: msgId },
       },
       recipient: 'all',
@@ -1194,7 +1210,7 @@ async function generateViaWebInner({
   const submitTurn = async () => {
     const waitedMs = Date.now() - queuedAt;
     if (waitedMs > 500) log(`  ⏳ 新建对话排队 ${(waitedMs / 1000).toFixed(1)}s（${lockName} 上有一条新对话还在建）`);
-    const conduit = await prepare(token, sentinel.hdrs, prompt, parts, model);
+    const conduit = await prepare(token, sentinel.hdrs, prompt, parts, model, { refs, conversationId, parentMessageId });
     body.messages[0].create_time = Date.now() / 1000;   // 排队过的请求刷新时间戳，别带上排队时长
     const ac = new AbortController();
     let idle = setTimeout(() => ac.abort(new Error('idle')), IDLE_MS);
