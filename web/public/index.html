@@ -55,11 +55,11 @@
   </aside>
 
   <main class="main">
-    <!-- 顶栏：对齐官方 ChatGPT 网页端布局 —— 左：模型+思考合并选择器｜中：聊天/工作切换｜右：通道切换 -->
+    <!-- 顶栏：左：对话标题｜中：聊天/工作切换（对齐官方网页端）｜右：通道切换 -->
     <header class="topbar">
       <div class="topbar-left">
         <button class="icon-btn only-mobile" id="btnMenu" title="对话列表">☰</button>
-        <div class="picker" id="modelPicker"></div>
+        <h1 id="convTitle">新对话</h1>
       </div>
       <div class="topbar-center">
         <div class="seg" id="modeGroup" role="tablist" aria-label="网页模式">
@@ -109,7 +109,10 @@
             <button class="chip chip-ref" id="btnRef" type="button" title="上传 1~4 张参考图（PNG / JPEG / WebP）">＋ 参考图</button>
             <input type="file" id="refInput" accept="image/png,image/jpeg,image/webp" multiple hidden />
           </div>
-          <button class="btn btn-primary send" id="btnSend">生成</button>
+          <div class="controls-right">
+            <div class="picker" id="modelPicker"></div>
+            <button class="btn btn-primary send" id="btnSend">生成</button>
+          </div>
         </div>
       </div>
       <div class="hint muted" id="hint"></div>

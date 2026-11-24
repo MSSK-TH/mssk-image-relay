@@ -485,6 +485,8 @@ function renderConversation() {
   const stream = $('#stream');
   stream.innerHTML = '';
   const conv = state.conv;
+  const titleEl = $('#convTitle');
+  if (titleEl) titleEl.textContent = conv ? conv.title : '新对话';
   if (!conv || conv.messages.length === 0) {
     stream.appendChild(buildEmpty());
     return;
@@ -1090,6 +1092,8 @@ async function generate(job) {
           rec.prog.row.remove();
           if (watching && updated) {
             state.conv = updated;
+            const titleEl = $('#convTitle');
+            if (titleEl) titleEl.textContent = updated.title || state.conv.title;
             renderConversation();
             $('#hint').textContent = evt.textOnly
               ? `💬 模型回复了文字（${evt.elapsed.toFixed(1)}s），可直接继续回复`
