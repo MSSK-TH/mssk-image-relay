@@ -3,6 +3,7 @@ services:
     image: node:22-alpine
     container_name: relay-keepalive
     restart: unless-stopped
+    mem_limit: 512m
     working_dir: /app
     command: ["node", "server.mjs"]
     network_mode: host

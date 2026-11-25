@@ -376,8 +376,7 @@ const CODEX_IMAGE_INSTRUCTIONS = [
 ].join('\n');
 
 const EFFORT_BY_MODEL = {
-  // 【2026-11-24】Codex Responses 实测档位（minimal 全不支持；gpt-5.5 不支持 max；ultra 实际按 max 执行故简化为 5 档）
-  'gpt-5.5': ['low', 'medium', 'high', 'xhigh'],
+  // 【2026-11-25】Codex Responses 实测档位（minimal 全不支持；ultra 实际按 max 执行故简化为 5 档；gpt-5.5 已由上游下线）
   'gpt-5.6-luna': ['low', 'medium', 'high', 'xhigh', 'max'],
   'gpt-5.6-sol': ['low', 'medium', 'high', 'xhigh', 'max'],
   'gpt-5.6-terra': ['low', 'medium', 'high', 'xhigh', 'max'],
@@ -395,7 +394,7 @@ const effortsFor = (model) => EFFORT_BY_MODEL[model] || DEFAULT_EFFORTS;
 const CODEX_MODEL_ORDER = [
   'gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.1-sol', 'gpt-6.1-terra',
   'gpt-6-sol', 'gpt-6-astra', 'gpt-6-luna',
-  'gpt-5.6-sol', 'gpt-5.6-luna', 'gpt-5.6-terra', 'gpt-5.5',
+  'gpt-5.6-sol', 'gpt-5.6-luna', 'gpt-5.6-terra',
 ];
 const FALLBACK_MODELS = ['gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6-astra', 'gpt-5.6-sol'];
 let modelsCache = { at: 0, list: FALLBACK_MODELS };
@@ -408,7 +407,7 @@ async function listModels() {
       const list = (j.data || [])
         .filter((m) => Array.isArray(m.supported_endpoint_types) && m.supported_endpoint_types.includes('openai-response'))
         .filter((m) => !(Array.isArray(m.supported_endpoint_types) && m.supported_endpoint_types.includes('image-generation')))
-        .filter((m) => !/(?:^gpt-image|auto-review|gpt-reserve|memory4)/i.test(m.id))
+        .filter((m) => !/(?:^gpt-image|^gpt-5\.5$|auto-review|gpt-reserve|memory4)/i.test(m.id))
         .map((m) => m.id);
       if (list.length) {
         list.sort((a, b) => {
