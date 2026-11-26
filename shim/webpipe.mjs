@@ -601,11 +601,20 @@ async function uploadImage(token, dataUrl, index = 1) {
 }
 
 // ---------------------------------------------------------------- 生成
-async function prepare(token, sentinel, prompt, parts, model, { refs = [], conversationId = '', parentMessageId = '' } = {}) {
+async function prepare(token, sentinel, prompt, parts, model, {
+  refs = [],
+  conversationId = '',
+  parentMessageId = '',
+  thinkingEffort = '',
+  isWork = false,
+  systemHints = [],
+} = {}) {
   const cookie = readCookie();
   const p = '/backend-api/f/conversation/prepare';
-  // 【2026-11-24】按网页端真实 /f/conversation/prepare 抓包对齐：
-  //   带图时附带 attachment_mime_types + prepare_image_upload_ids；续接时带 conversation_id + parent_message_id。
+  // 【2026-11-26】按网页端勾选「创建图像」真实 /f/conversation/prepare 抓包对齐：
+  //   · 附带 system_hints: ["picture_v2"] 显式指定图像工具，避免模型偷懒走代码改图
+  //   · 同步传入 thinking_effort；work (-wm) 模式补齐 model_response_contracts + conversation_origin:'tpp'
+  //   · 带图时附带 attachment_mime_types + prepare_image_upload_ids；续接时带 conversation_id + parent_message_id
   const body = {
     ...(refs.length ? {
       attachment_mime_types: refs.map((r) => r.mime),
@@ -618,7 +627,13 @@ async function prepare(token, sentinel, prompt, parts, model, { refs = [], conve
     parent_message_id: conversationId ? (parentMessageId || 'client-created-root') : 'client-created-root',
     timezone: 'Asia/Shanghai',
     timezone_offset_min: -480,
+    ...(isWork ? {
+      model_response_contracts: [{ id: 'web.mica.v1' }],
+      conversation_origin: 'tpp',
+    } : {}),
     is_do_not_remember: false,
+    ...(systemHints && systemHints.length ? { system_hints: systemHints } : {}),
+    ...(thinkingEffort ? { thinking_effort: thinkingEffort } : {}),
     local_function_names: ['local.continue_in_work'],
     client_prepare_dispatch: 'debounced',
     client_prepare_source: 'composer_editor_state',
@@ -630,8 +645,8 @@ async function prepare(token, sentinel, prompt, parts, model, { refs = [], conve
   });
   const text = await r.text();
   if (!r.ok) {
-    log(`  [METRIC] prepare HTTP ${r.status} | surface=${currentSurfaceMode()} | model=${model} | parts=${parts.length} | bodyLen=${JSON.stringify(body).length} | resp=${String(text).slice(0, 140).replace(/\s+/g, ' ')}`);
-    throw new Error(`prepare HTTP ${r.status}: ${text.slice(0, 200)}`);
+    log(`  [METRIC] prepare HTTP ${r.status} | surface=${currentSurfaceMode()} | model=${model} | hints=${(systemHints || []).join(',') || 'none'} | parts=${parts.length} | bodyLen=${JSON.stringify(body).length} | resp=${String(text).slice(0, 140).replace(/\s+/g, ' ')}`);
+    throw Object.assign(new Error(`prepare HTTP ${r.status}: ${text.slice(0, 200)}`), { status: r.status, bodyText: text });
   }
   const conduit = JSON.parse(text).conduit_token || '';
   if (!conduit) {
@@ -1155,10 +1170,23 @@ async function generateViaWebInner({
 
   const cookie = readCookie();
   const p = '/backend-api/f/conversation';
-  // 【2026-11-24】按网页端真实带参考图 /f/conversation 抓包对齐：
-  //   · parts[].asset_pointer 统一使用 sediment://<file_id>（旧版 file-service:// 已过时）
-  //   · attachments[] 修正字段名为 mime_type（旧版误写 mimeType 导致诊断 mime=[?]）并补齐 source:'local'
-  //   · 不带已废弃的 system_hints
+  // 【2026-11-26】按网页端勾选「创建图像」真实 /f/conversation 抓包对齐：
+  //   · parts[].asset_pointer 统一使用 sediment://<file_id>；attachments[] 使用 mime_type + source:'local'
+  //   · 恢复 system_hints: ['picture_v2']（顶层 + messages[0].metadata + prepare 三处同步携带），
+  //     显式触发官方「创建图像」工具，防止模型改走 Python 代码硬改图（可用 WEB_SYSTEM_HINTS=none 关闭）
+  //   · work (-wm) 模式补齐 model_response_contracts + conversation_origin:'tpp'
+  const reqSurface = currentSurfaceMode();
+  const isWorkModel = reqSurface === 'work' || String(model || '').endsWith('-wm');
+  const normEffort = normalizeWebEffort(effort, { isWork: isWorkModel, model });
+  if (normEffort.note) log(`  ℹ️ ${normEffort.note}`);
+
+  const envHints = process.env.WEB_SYSTEM_HINTS;
+  let activeHints = envHints === undefined
+    ? ['picture_v2']
+    : (envHints.trim().toLowerCase() === 'none' || !envHints.trim()
+      ? []
+      : envHints.split(',').map((s) => s.trim()).filter(Boolean));
+
   const msgId = crypto.randomUUID();
   const body = {
     turn_attribution: { turn_trigger: 'composer' },
@@ -1167,7 +1195,13 @@ async function generateViaWebInner({
     parent_message_id: conversationId ? (parentMessageId || 'client-created-root') : 'client-created-root',
     timezone: 'Asia/Shanghai',
     timezone_offset_min: -480,
+    ...(isWorkModel ? {
+      model_response_contracts: [{ id: 'web.mica.v1' }],
+      conversation_origin: 'tpp',
+    } : {}),
     is_do_not_remember: false,
+    ...(activeHints.length ? { system_hints: activeHints } : {}),
+    ...(normEffort.value ? { thinking_effort: normEffort.value } : {}),
     client_contextual_info: {
       app_name: 'chatgpt.com',
       app_surface: 'codex_browser',
@@ -1196,6 +1230,7 @@ async function generateViaWebInner({
           })),
         } : {}),
         automation_creation_attribution: { origin: 'conversation', flow_id: msgId },
+        ...(activeHints.length ? { system_hints: activeHints } : {}),
       },
       recipient: 'all',
       status: 'finished_successfully',
@@ -1209,17 +1244,6 @@ async function generateViaWebInner({
   // ★ 续接同一个对话（2026-10-27 实测通过）：带上 conversation_id，
   //   后端就会把这条消息挂到 parent_message_id 指的那个节点下，不再新建对话。
   if (conversationId) body.conversation_id = conversationId;
-  // 【2026-11-23】推理强度（thinking_effort）按上游真实 /backend-api/models 校准与别名兜底：
-  //   · chat 思考模型：standard / extended（即时档 -instant 不接受 thinking_effort）
-  //   · work (-wm) 全部 10 个模型：min / standard / extended / xhigh / max
-  //   · 通用别名自动归一，彻底防止 Agent/旧客户端把"高/中/轻度"误写成 high/medium/low/minimal 触发 422
-  const reqSurface = currentSurfaceMode();
-  const isWorkModel = reqSurface === 'work' || String(model || '').endsWith('-wm');
-  const normEffort = normalizeWebEffort(effort, { isWork: isWorkModel, model });
-  if (normEffort.note) log(`  ℹ️ ${normEffort.note}`);
-  if (normEffort.value) {
-    body.thinking_effort = normEffort.value;
-  }
 
   // 【2026-11-06】只锁"新建对话"这一个动作，不锁普通请求。
   //   · 真人可以有两条请求在飞（两个标签页各自改图）→ 续接对话并发是允许的
@@ -1233,7 +1257,31 @@ async function generateViaWebInner({
   const submitTurn = async () => {
     const waitedMs = Date.now() - queuedAt;
     if (waitedMs > 500) log(`  ⏳ 新建对话排队 ${(waitedMs / 1000).toFixed(1)}s（${lockName} 上有一条新对话还在建）`);
-    const conduit = await prepare(token, sentinel.hdrs, prompt, parts, model, { refs, conversationId, parentMessageId });
+    const doPrepare = (hints) => prepare(token, sentinel.hdrs, prompt, parts, bodyModel, {
+      refs,
+      conversationId,
+      parentMessageId,
+      thinkingEffort: normEffort.value || '',
+      isWork: isWorkModel,
+      systemHints: hints,
+    });
+    const stripHints = () => {
+      activeHints = [];
+      delete body.system_hints;
+      if (body.messages?.[0]?.metadata) delete body.messages[0].metadata.system_hints;
+    };
+    let conduit;
+    try {
+      conduit = await doPrepare(activeHints);
+    } catch (e) {
+      if (e?.status === 422 && activeHints.length) {
+        log(`  ℹ️ prepare 带 system_hints=${activeHints.join(',')} 返回 422 → 去掉 system_hints 重试一次`);
+        stripHints();
+        conduit = await doPrepare([]);
+      } else {
+        throw e;
+      }
+    }
     body.messages[0].create_time = Date.now() / 1000;   // 排队过的请求刷新时间戳，别带上排队时长
     const ac = new AbortController();
     let idle = setTimeout(() => ac.abort(new Error('idle')), IDLE_MS);
@@ -1241,9 +1289,7 @@ async function generateViaWebInner({
     const keepAlive = () => { clearTimeout(idle); idle = setTimeout(() => ac.abort(new Error('idle')), IDLE_MS); };
     try {
       let r;
-      // 【2026-11-04】422 = 上游判定请求体非法。实测原因之一是 model slug 这个账号不认
-      // （比如显式传 gpt-6-instant）。这种情况不该直接判死退回原生 ——
-      // 先用账号默认模型重试一次，能出图就走网页管线。
+      let strippedHintsOnce = false;
       for (let attempt = 0; ; attempt++) {
         body.model = bodyModel;
         if (process.env.WEB_DEBUG_BODY === '1') log('  [DEBUG body] ' + JSON.stringify(body));
@@ -1265,13 +1311,13 @@ async function generateViaWebInner({
         // 记冷却窗口，别继续踩。
         if (r.status === 403 || r.status === 422) {
           const kind = r.status === 403 ? '403-feng-kong' : '422-body-rejected';
-          log(`  [METRIC] conversation HTTP ${r.status} ${kind} | surface=${reqSurface} | model=${bodyModel} | effort=${body.thinking_effort || 'none'} | refs=${refs.length} | bodyLen=${JSON.stringify(body).length} | conv=${conversationId ? 'resume' : 'new'} | resp=${String(t422).slice(0, 140).replace(/\s+/g, ' ')}`);
+          log(`  [METRIC] conversation HTTP ${r.status} ${kind} | surface=${reqSurface} | model=${bodyModel} | effort=${body.thinking_effort || 'none'} | hints=${activeHints.join(',') || 'none'} | refs=${refs.length} | bodyLen=${JSON.stringify(body).length} | conv=${conversationId ? 'resume' : 'new'} | resp=${String(t422).slice(0, 140).replace(/\s+/g, ' ')}`);
         }
         // 【2026-11-18】把两类错误彻底分开（之前混为一谈，导致误冷却账号、把排查方向带偏）：
         //   ① 403 / "Unusual activity"  = 真风控 → 冷却该号、换号重试
         //   ② 422 / "Invalid conversation body" = **我们自己的 body 非法**（字段/值写错）
-        //      → 不该冷却账号，也不该当风控；标记成 webBug 让上层直接报错、保留诊断信息
-        //      （实测成因：model 用版本名 gpt-6、带已废弃的 system_hints、thinking_effort="undefined"/"minimal"）
+        //      → 若当前带了 system_hints 且未降级试过，先去掉 system_hints 重做 prepare 重试一次；
+        //      → 否则不冷却账号、不换号重试，标记成 webBug 让上层直接报错、保留诊断信息
         if (/Unusual activity/i.test(t422) || r.status === 403) {
           const why = '上游风控 Unusual activity';
           markCookieBlocked(COOKIE_BLOCK_MS, why);
@@ -1281,6 +1327,14 @@ async function generateViaWebInner({
           });
         }
         if (r.status === 422 && /Invalid conversation body/i.test(t422)) {
+          if (activeHints.length && !strippedHintsOnce) {
+            strippedHintsOnce = true;
+            log(`  ℹ️ conversation 带 system_hints=${activeHints.join(',')} 返回 422 → 去掉 system_hints 重做 prepare 重试一次`);
+            stripHints();
+            conduit = await doPrepare([]);
+            body.messages[0].create_time = Date.now() / 1000;
+            continue;
+          }
           // 我们的请求体有问题：不冷却账号、不换号重试（换号也一样失败），直接把诊断抛上去
           log('  ‼ 422 Invalid conversation body = 请求体非法（不是风控，账号不冷却）'
             + `；surface=${reqSurface} model=${bodyModel} effort=${body.thinking_effort || 'none'} bodyLen=${JSON.stringify(body).length}`);
