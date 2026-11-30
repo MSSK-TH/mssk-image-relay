@@ -615,10 +615,13 @@ async function prepare(token, sentinel, prompt, parts, model, {
   //   · 附带 system_hints: ["picture_v2"] 显式指定图像工具，避免模型偷懒走代码改图
   //   · 同步传入 thinking_effort；work (-wm) 模式补齐 model_response_contracts + conversation_origin:'tpp'
   //   · 带图时附带 attachment_mime_types + prepare_image_upload_ids；续接时带 conversation_id + parent_message_id
+  // 【2026-11-30】实测上游 /f/conversation/prepare 对 prepare_image_upload_ids 有硬上限（最多 2 个，
+  //   传 >=3 个无论 chat/work 一律 HTTP 422 Invalid conversation body）；attachment_mime_types 无此限制，
+  //   完整参考图由后续 /f/conversation 的 parts + metadata.attachments 携带，这里只传前 2 个预热 id。
   const body = {
     ...(refs.length ? {
       attachment_mime_types: refs.map((r) => r.mime),
-      prepare_image_upload_ids: refs.map((r) => r.file_id),
+      prepare_image_upload_ids: refs.slice(0, 2).map((r) => r.file_id),
     } : {}),
     client_prepare_state: 'sent',
     ...(conversationId ? { conversation_id: conversationId } : {}),
